@@ -55,7 +55,14 @@ export default defineConfig(({ mode }) => {
               if (id.includes('react-router')) {
                 return 'vendor-router';
               }
-              if (id.includes('/react-dom/') || id.includes('\\react-dom\\') || id.includes('/react/') || id.includes('\\react\\')) {
+              if (
+                id.includes('/react-dom/') ||
+                id.includes('\\react-dom\\') ||
+                id.includes('/react/') ||
+                id.includes('\\react\\') ||
+                id.includes('/scheduler/') ||
+                id.includes('\\scheduler\\')
+              ) {
                 return 'vendor-react';
               }
               return 'vendor';
