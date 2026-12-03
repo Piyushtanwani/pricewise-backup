@@ -3,6 +3,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { predictPrices } from '../src/services/predictionService';
 import { answer } from '../src/services/assistant';
+import prisma from '../src/utils/prisma';
+import { requireIsolatedTestDatabase, verifyConnectedTestDatabaseIdentity } from './testDbGuard';
 
 test('predictPrices returns honest deterministic fallback with confidence bounds when service is unreachable', async () => {
   // Empty or short series test
@@ -41,6 +43,8 @@ test('predictPrices enforces non-negative price forecasts on declining trend', a
 });
 
 test('assistant.answer grounds product results in real catalogue items without inventing facts', async () => {
+  requireIsolatedTestDatabase();
+  await verifyConnectedTestDatabaseIdentity(prisma);
   const res = await answer('Recommend an Apple smartphone');
   assert.equal(res.role, 'assistant');
   assert.ok(res.products.length > 0);

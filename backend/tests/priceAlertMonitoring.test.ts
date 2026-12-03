@@ -3,6 +3,7 @@ import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { SendMailOptions, Transporter } from 'nodemailer';
 import prisma from '../src/utils/prisma';
+import { requireIsolatedTestDatabase, verifyConnectedTestDatabaseIdentity } from './testDbGuard';
 import {
   checkActivePriceAlerts,
   processNotificationJobs,
@@ -52,6 +53,8 @@ afterEach(async () => {
 
 // Helper to create test fixtures
 async function createTestFixture() {
+  requireIsolatedTestDatabase();
+  await verifyConnectedTestDatabaseIdentity(prisma);
   const timestamp = Date.now();
   const testUser = await prisma.user.create({
     data: {

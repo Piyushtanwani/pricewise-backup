@@ -1,2 +1,4 @@
-// Lets modules that read config load without a real .env (tests never call external services).
-process.env.JWT_SECRET ??= 'test-only-secret';
+import { configureUnitTestEnvironment } from './testDbGuard';
+
+// Establish fail-closed test isolation BEFORE any PrismaClient or app config loads.
+configureUnitTestEnvironment();

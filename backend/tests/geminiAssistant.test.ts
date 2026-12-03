@@ -8,6 +8,7 @@ import { ToolExecutor } from '../src/services/gemini/toolExecutor';
 import { AIOrchestrator } from '../src/services/gemini/aiOrchestrator';
 import { setGeminiClientForTesting } from '../src/services/gemini/geminiClient';
 import { GroqFormatter } from '../src/services/gemini/groqFormatter';
+import { env } from '../src/config/env';
 
 test('1. Tool Registry declares all 11 required Gemini functions with valid parameters', () => {
   const expectedTools = [
@@ -101,12 +102,15 @@ test('4. AIOrchestrator executes mocked Gemini tool-calling loop and attaches ve
   const origExecute = ToolExecutor.execute;
   const origResolveCards = ResponseFormatter.resolveProductCards;
   const origFormat = GroqFormatter.format;
+  const origGeminiKey = env.gemini.apiKey;
+  env.gemini.apiKey = 'test-mock-gemini-key';
 
   t.after(() => {
     setGeminiClientForTesting(null);
     ToolExecutor.execute = origExecute;
     ResponseFormatter.resolveProductCards = origResolveCards;
     GroqFormatter.format = origFormat;
+    env.gemini.apiKey = origGeminiKey;
   });
 
   let callCount = 0;
@@ -185,9 +189,12 @@ test('4. AIOrchestrator executes mocked Gemini tool-calling loop and attaches ve
 
 test('5. AIOrchestrator handles technical QA queries without tool calls', async (t) => {
   const origFormat = GroqFormatter.format;
+  const origGeminiKey = env.gemini.apiKey;
+  env.gemini.apiKey = 'test-mock-gemini-key';
   t.after(() => {
     setGeminiClientForTesting(null);
     GroqFormatter.format = origFormat;
+    env.gemini.apiKey = origGeminiKey;
   });
 
   setGeminiClientForTesting({

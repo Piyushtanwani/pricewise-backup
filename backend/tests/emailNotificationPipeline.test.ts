@@ -3,6 +3,7 @@ import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { SendMailOptions, Transporter } from 'nodemailer';
 import prisma from '../src/utils/prisma';
+import { requireIsolatedTestDatabase, verifyConnectedTestDatabaseIdentity } from './testDbGuard';
 import { evaluatePriceChange } from '../src/services/alertEngine';
 import {
   sendPriceDropAlertEmail,
@@ -51,15 +52,46 @@ afterEach(() => {
   setTransporterForTesting(null);
 });
 
-// -----------------------------------------------------------------------------------------
-// 1. A genuine price drop crossing the user's alert threshold
-// -----------------------------------------------------------------------------------------
-test('1. Genuine price drop crossing alert threshold sends real database product and retailer data', async () => {
-  // Query a genuine product from catalogue
-  const genuineProduct = await prisma.product.findFirst({
-    where: {
-      id: { notIn: Array.from(SYNTHETIC_PRODUCT_IDS) },
-      stores: { some: { stockStatus: 'IN_STOCK' } },
+async function createIsolatedEmailFixture(
+  tag: string,
+  opts: {
+    initialPrice?: number;
+    targetPrice?: number;
+    lastCheckedAt?: Date;
+  } = {},
+) {
+  requireIsolatedTestDatabase();
+  await verifyConnectedTestDatabaseIdentity(prisma);
+  const uid = `${tag}-${Date.now()}-${Math.floor(Math.random() * 100000)}`;
+  const initialPrice = opts.initialPrice ?? 42000;
+  const targetPrice = opts.targetPrice ?? 45000;
+  const lastCheckedAt = opts.lastCheckedAt ?? new Date();
+
+  const store = await prisma.store.create({
+    data: {
+      name: `Test Retailer ${uid}`,
+      slug: `test-retailer-${uid}`,
+    },
+  });
+
+  const product = await prisma.product.create({
+    data: {
+      name: `Test Flagship Phone ${uid}`,
+      brand: 'TestBrand',
+      category: 'Mobiles',
+      bestPrice: initialPrice,
+      mrp: initialPrice + 10000,
+      bestStoreId: store.id,
+      stores: {
+        create: {
+          storeId: store.id,
+          currentPrice: initialPrice,
+          mrp: initialPrice + 10000,
+          productUrl: `https://example.com/product/${uid}`,
+          stockStatus: 'IN_STOCK',
+          lastCheckedAt,
+        },
+      },
     },
     include: {
       stores: { include: { store: true } },
@@ -67,29 +99,18 @@ test('1. Genuine price drop crossing alert threshold sends real database product
     },
   });
 
-  assert.ok(genuineProduct, 'Catalogue should contain at least one genuine product');
-
-  // Verify fresh listing
-  const activeListing = genuineProduct.stores.find((s) => s.stockStatus !== 'OUT_OF_STOCK') || genuineProduct.stores[0];
-  await prisma.productStore.update({
-    where: { id: activeListing.id },
-    data: { lastCheckedAt: new Date(), currentPrice: 42000 },
-  });
-
-  // Create temporary test user & alert
-  const testUser = await prisma.user.create({
+  const user = await prisma.user.create({
     data: {
-      email: `test-genuine-drop-${Date.now()}@example.com`,
-      name: 'Piyush Tester',
+      email: `test-${uid}@example.com`,
+      name: `Tester ${uid}`,
       password: 'password123',
     },
   });
 
-  const targetPrice = 45000;
   const alert = await prisma.alert.create({
     data: {
-      userId: testUser.id,
-      productId: genuineProduct.id,
+      userId: user.id,
+      productId: product.id,
       targetPrice,
       notifyEmail: true,
       notifyInApp: true,
@@ -97,43 +118,58 @@ test('1. Genuine price drop crossing alert threshold sends real database product
     },
   });
 
+  const cleanup = async () => {
+    await prisma.notificationJob.deleteMany({ where: { alertId: alert.id } });
+    await prisma.notification.deleteMany({ where: { userId: user.id } });
+    await prisma.alert.deleteMany({ where: { id: alert.id } });
+    await prisma.productStore.deleteMany({ where: { productId: product.id } });
+    await prisma.product.deleteMany({ where: { id: product.id } });
+    await prisma.store.deleteMany({ where: { id: store.id } });
+    await prisma.user.deleteMany({ where: { id: user.id } });
+  };
+
+  return { store, product, user, alert, listing: product.stores[0], cleanup };
+}
+
+// -----------------------------------------------------------------------------------------
+// 1. A genuine price drop crossing the user's alert threshold
+// -----------------------------------------------------------------------------------------
+test('1. Genuine price drop crossing alert threshold sends real database product and retailer data', async () => {
+  const { product, user, alert, store, cleanup } = await createIsolatedEmailFixture('genuine-drop', {
+    initialPrice: 42000,
+    targetPrice: 45000,
+  });
+
   try {
     const previousBest = 48000;
     const newBest = 42000;
 
-    const notifCount = await evaluatePriceChange(genuineProduct.id, previousBest, newBest);
+    const notifCount = await evaluatePriceChange(product.id, previousBest, newBest);
     assert.ok(notifCount >= 1, 'Should create at least 1 notification');
 
     // Verify email was dispatched
     assert.equal(mock.sentMails.length, 1, 'Exactly one price drop email should be sent');
     const sent = mock.sentMails[0];
 
-    assert.equal(sent.to, testUser.email);
-    assert.ok(typeof sent.subject === 'string' && sent.subject.includes(genuineProduct.name));
+    assert.equal(sent.to, user.email);
+    assert.ok(typeof sent.subject === 'string' && sent.subject.includes(product.name));
     assert.ok(typeof sent.subject === 'string' && sent.subject.includes('42,000'));
 
     const html = String(sent.html);
-    // Real data checks
-    assert.ok(html.includes(genuineProduct.name), 'Email HTML must contain the real product name');
+    assert.ok(html.includes(product.name), 'Email HTML must contain the real product name');
     assert.ok(html.includes('42,000'), 'Email HTML must contain current price');
     assert.ok(html.includes('48,000'), 'Email HTML must contain real previous price');
     assert.ok(html.includes('6,000'), 'Email HTML must contain real calculated savings (48000 - 42000 = 6000)');
     assert.ok(html.includes('13% off'), 'Email HTML must contain verified percentage savings (6000/48000 = 12.5% -> 13%)');
+    assert.ok(html.includes(store.name), `Email HTML must reference real store name (${store.name})`);
 
-    const expectedStore = genuineProduct.bestStore?.name || activeListing.store.name;
-    assert.ok(html.includes(expectedStore), `Email HTML must reference real store name (${expectedStore})`);
-
-    // Must NOT contain mock demo fallbacks
     assert.ok(!html.includes('Retail Store'), 'Email must NOT contain hardcoded fallback "Retail Store"');
     assert.ok(!html.includes('tracked smartphone just got cheaper'), 'Email must not contain hardcoded "smartphone" copy');
 
-    // Verify alert is marked triggered
     const freshAlert = await prisma.alert.findUnique({ where: { id: alert.id } });
     assert.ok(freshAlert?.triggeredAt, 'Alert must be marked with triggeredAt timestamp to prevent duplicate firing');
   } finally {
-    await prisma.alert.deleteMany({ where: { id: alert.id } });
-    await prisma.notification.deleteMany({ where: { userId: testUser.id } });
-    await prisma.user.deleteMany({ where: { id: testUser.id } });
+    await cleanup();
   }
 });
 
@@ -141,41 +177,20 @@ test('1. Genuine price drop crossing alert threshold sends real database product
 // 2. No price change
 // -----------------------------------------------------------------------------------------
 test('2. No price change does not trigger price drop email', async () => {
-  const genuineProduct = await prisma.product.findFirst({
-    where: { id: { notIn: Array.from(SYNTHETIC_PRODUCT_IDS) } },
-    include: { stores: { include: { store: true } } },
-  });
-  assert.ok(genuineProduct);
-
-  const testUser = await prisma.user.create({
-    data: {
-      email: `test-no-change-${Date.now()}@example.com`,
-      name: 'Unchanged Price User',
-      password: 'password123',
-    },
-  });
-
-  const alert = await prisma.alert.create({
-    data: {
-      userId: testUser.id,
-      productId: genuineProduct.id,
-      targetPrice: 50000,
-      notifyEmail: true,
-      isActive: true,
-    },
+  const { product, alert, cleanup } = await createIsolatedEmailFixture('no-change', {
+    initialPrice: 40000,
+    targetPrice: 50000,
   });
 
   try {
-    // Current price is equal to previous price: NO price drop occurred
     const price = 40000;
-    await evaluatePriceChange(genuineProduct.id, price, price);
+    await evaluatePriceChange(product.id, price, price);
 
     assert.equal(mock.sentMails.length, 0, 'No email must be sent when price did not change');
     const freshAlert = await prisma.alert.findUnique({ where: { id: alert.id } });
     assert.equal(freshAlert?.triggeredAt, null, 'Alert should not be triggered when price was unchanged');
   } finally {
-    await prisma.alert.deleteMany({ where: { id: alert.id } });
-    await prisma.user.deleteMany({ where: { id: testUser.id } });
+    await cleanup();
   }
 });
 
@@ -183,39 +198,19 @@ test('2. No price change does not trigger price drop email', async () => {
 // 3. Price above the alert threshold
 // -----------------------------------------------------------------------------------------
 test('3. Price above alert threshold does not trigger email', async () => {
-  const genuineProduct = await prisma.product.findFirst({
-    where: { id: { notIn: Array.from(SYNTHETIC_PRODUCT_IDS) } },
-  });
-  assert.ok(genuineProduct);
-
-  const testUser = await prisma.user.create({
-    data: {
-      email: `test-above-target-${Date.now()}@example.com`,
-      name: 'High Target User',
-      password: 'password123',
-    },
-  });
-
-  const alert = await prisma.alert.create({
-    data: {
-      userId: testUser.id,
-      productId: genuineProduct.id,
-      targetPrice: 30000, // target is 30,000
-      notifyEmail: true,
-      isActive: true,
-    },
+  const { product, alert, cleanup } = await createIsolatedEmailFixture('above-target', {
+    initialPrice: 40000,
+    targetPrice: 30000,
   });
 
   try {
-    // Price drops from 50,000 to 40,000, but is STILL above the target 30,000
-    await evaluatePriceChange(genuineProduct.id, 50000, 40000);
+    await evaluatePriceChange(product.id, 50000, 40000);
 
     assert.equal(mock.sentMails.length, 0, 'No email must be sent because price is above threshold');
     const freshAlert = await prisma.alert.findUnique({ where: { id: alert.id } });
     assert.equal(freshAlert?.triggeredAt, null);
   } finally {
-    await prisma.alert.deleteMany({ where: { id: alert.id } });
-    await prisma.user.deleteMany({ where: { id: testUser.id } });
+    await cleanup();
   }
 });
 
@@ -223,61 +218,26 @@ test('3. Price above alert threshold does not trigger email', async () => {
 // 4. Missing or stale price data
 // -----------------------------------------------------------------------------------------
 test('4. Missing or stale price data suppresses email alert', async () => {
-  const genuineProduct = await prisma.product.findFirst({
-    where: { id: { notIn: Array.from(SYNTHETIC_PRODUCT_IDS) } },
-    include: { stores: true },
-  });
-  assert.ok(genuineProduct && genuineProduct.stores.length > 0);
-
-  const listing = genuineProduct.stores[0];
-
-  // Set lastCheckedAt to 45 days ago (stale) for all listings
   const staleDate = new Date(Date.now() - 45 * 24 * 60 * 60 * 1000);
-  await prisma.productStore.updateMany({
-    where: { productId: genuineProduct.id },
-    data: { lastCheckedAt: staleDate },
-  });
-
-  // Verify freshness helper directly
-  assert.equal(isPriceFresh(staleDate), false, '45 days old price should be identified as stale');
-  assert.equal(isPriceFresh(null), false, 'Null timestamp should be identified as stale');
-  assert.equal(isPriceFresh(new Date()), true, 'Current timestamp should be identified as fresh');
-
-  const testUser = await prisma.user.create({
-    data: {
-      email: `test-stale-${Date.now()}@example.com`,
-      name: 'Stale Check User',
-      password: 'password123',
-    },
-  });
-
-  const alert = await prisma.alert.create({
-    data: {
-      userId: testUser.id,
-      productId: genuineProduct.id,
-      targetPrice: 50000,
-      notifyEmail: true,
-      isActive: true,
-    },
+  const { product, cleanup } = await createIsolatedEmailFixture('stale', {
+    initialPrice: 40000,
+    targetPrice: 50000,
+    lastCheckedAt: staleDate,
   });
 
   try {
-    // Attempt evaluation with stale data
-    const result = await evaluatePriceChange(genuineProduct.id, 60000, 40000);
+    assert.equal(isPriceFresh(staleDate), false, '45 days old price should be identified as stale');
+    assert.equal(isPriceFresh(null), false, 'Null timestamp should be identified as stale');
+    assert.equal(isPriceFresh(new Date()), true, 'Current timestamp should be identified as fresh');
+
+    const result = await evaluatePriceChange(product.id, 60000, 40000);
     assert.equal(result, 0, 'Evaluation should return 0 when price is stale');
     assert.equal(mock.sentMails.length, 0, 'No email should be dispatched on stale price');
 
-    // Also verify missing or invalid price <= 0 returns 0
-    const zeroResult = await evaluatePriceChange(genuineProduct.id, 60000, 0);
+    const zeroResult = await evaluatePriceChange(product.id, 60000, 0);
     assert.equal(zeroResult, 0, 'Zero or negative price must return 0');
   } finally {
-    // Restore listing lastCheckedAt
-    await prisma.productStore.updateMany({
-      where: { productId: genuineProduct.id },
-      data: { lastCheckedAt: new Date() },
-    });
-    await prisma.alert.deleteMany({ where: { id: alert.id } });
-    await prisma.user.deleteMany({ where: { id: testUser.id } });
+    await cleanup();
   }
 });
 
@@ -419,60 +379,31 @@ test('7. Invalid product URL or missing optional fields handled safely with HTML
 // 8. Duplicate alert prevention and re-arming
 // -----------------------------------------------------------------------------------------
 test('8. Duplicate alert prevention and re-arming behavior', async () => {
-  const genuineProduct = await prisma.product.findFirst({
-    where: {
-      id: { notIn: Array.from(SYNTHETIC_PRODUCT_IDS) },
-      stores: { some: { stockStatus: 'IN_STOCK' } },
-    },
-    include: { stores: true },
-  });
-  assert.ok(genuineProduct);
-
-  await prisma.productStore.updateMany({
-    where: { productId: genuineProduct.id },
-    data: { lastCheckedAt: new Date() },
-  });
-
-  const testUser = await prisma.user.create({
-    data: {
-      email: `test-dup-${Date.now()}@example.com`,
-      name: 'Dup Tester',
-      password: 'password123',
-    },
-  });
-
-  const alert = await prisma.alert.create({
-    data: {
-      userId: testUser.id,
-      productId: genuineProduct.id,
-      targetPrice: 50000,
-      notifyEmail: true,
-      isActive: true,
-    },
+  const { product, alert, cleanup } = await createIsolatedEmailFixture('dup', {
+    initialPrice: 48000,
+    targetPrice: 50000,
   });
 
   try {
     // First drop: price goes from 55,000 to 48,000 (crosses target 50,000)
-    await evaluatePriceChange(genuineProduct.id, 55000, 48000);
+    await evaluatePriceChange(product.id, 55000, 48000);
     assert.equal(mock.sentMails.length, 1, 'First price drop triggers exactly 1 email');
 
     // Second sync: price drops even further from 48,000 to 47,000
     // Because alert is already triggered (alert.triggeredAt is not null), it should NOT send duplicate email
-    await evaluatePriceChange(genuineProduct.id, 48000, 47000);
+    await evaluatePriceChange(product.id, 48000, 47000);
     assert.equal(mock.sentMails.length, 1, 'Duplicate email must be suppressed while alert remains in triggered state');
 
     // Re-arm: price rises back above target (to 52,000)
-    await evaluatePriceChange(genuineProduct.id, 47000, 52000);
+    await evaluatePriceChange(product.id, 47000, 52000);
     const rearmedAlert = await prisma.alert.findUnique({ where: { id: alert.id } });
     assert.equal(rearmedAlert?.triggeredAt, null, 'Alert should be re-armed when price rises back above target');
 
     // Third drop: price drops below target again (52,000 to 46,000)
-    await evaluatePriceChange(genuineProduct.id, 52000, 46000);
+    await evaluatePriceChange(product.id, 52000, 46000);
     assert.equal(mock.sentMails.length, 2, 'Re-armed alert should fire again on subsequent genuine price drop');
   } finally {
-    await prisma.alert.deleteMany({ where: { id: alert.id } });
-    await prisma.notification.deleteMany({ where: { userId: testUser.id } });
-    await prisma.user.deleteMany({ where: { id: testUser.id } });
+    await cleanup();
   }
 });
 
