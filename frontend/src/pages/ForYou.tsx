@@ -1,5 +1,5 @@
 import { useState, useEffect } from "react"
-import { Sparkles, Loader2, TrendingDown, Star, BookmarkCheck } from "lucide-react"
+import { Sparkles, Loader2, TrendingDown, BookmarkCheck } from "lucide-react"
 import ProductCard from "../components/ui/ProductCard"
 import { api } from "../services/api"
 import { useAuth } from "../context/AuthContext"

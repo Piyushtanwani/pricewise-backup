@@ -2,13 +2,12 @@ import React, { useState, useEffect, useCallback } from "react"
 import {
   ShieldCheck, ShieldAlert, BarChart3, Package, Users, Bell, RefreshCw, Plus,
   Search, Trash2, Edit2, CheckCircle2, AlertTriangle, X,
-  TrendingDown, ExternalLink, UserCheck, UserX, Loader2, Play,
+  TrendingDown, UserCheck, UserX, Loader2, Play,
   ChevronLeft, ChevronRight
 } from "lucide-react"
 import { useNavigate } from "react-router"
 import { useAuth } from "../context/AuthContext"
 import { api } from "../services/api"
-import Badge from "../components/ui/Badge"
 
 const fmt = (n?: number | null) => (n !== undefined && n !== null ? "₹" + Math.round(n).toLocaleString("en-IN") : "—")
 
@@ -215,7 +214,6 @@ function AdminPagination({
 
 export default function Admin() {
   const { user, isAuthenticated, isAdmin, loading: authLoading } = useAuth()
-  const navigate = useNavigate()
 
   const [activeTab, setActiveTab] = useState<"reports" | "products" | "users" | "queue">("reports")
   const [loading, setLoading] = useState(false)
@@ -343,7 +341,7 @@ export default function Admin() {
   }, [queuePage, queueLimit, queueStatus])
 
   useEffect(() => {
-    if (!authLoading && (!isAuthenticated || !isAdmin)) {
+    if (authLoading || !isAuthenticated || !isAdmin) {
       return
     }
     if (activeTab === "reports") loadReports()
@@ -568,7 +566,7 @@ export default function Admin() {
 
   return (
     <div className="min-h-screen bg-[#f4f6fb] pt-16 pb-12">
-      <div className="max-w-[1440px] mx-auto px-6 py-6">
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-4 sm:py-6">
         {/* Top Header */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-slate-900 rounded-2xl p-6 text-white mb-6 shadow-md border border-slate-800">
           <div className="flex items-center gap-3">

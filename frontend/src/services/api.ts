@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { normalizeApiBase } from '../utils/urlHelpers';
 import type {
   Product,
   CatalogMeta,
@@ -21,12 +22,6 @@ import type {
   AlertsResponse,
   NotificationsResponse,
 } from '../types/user';
-
-const normalizeApiBase = (url?: string): string => {
-  if (!url || !url.trim()) return '/api';
-  const trimmed = url.trim().replace(/\/+$/, '');
-  return trimmed.endsWith('/api') ? trimmed : `${trimmed}/api`;
-};
 
 const API_BASE = normalizeApiBase(import.meta.env.VITE_API_URL || (import.meta.env as any).API_URL);
 
@@ -292,20 +287,18 @@ export const api = {
   async setPriceAlert(data: {
     productId: string;
     targetPrice: number;
-    email: string;
     userName?: string;
     notifyStock?: boolean;
-  }): Promise<{ success: boolean; message: string; alertId?: string }> {
+  }): Promise<{ success: boolean; emailSent?: boolean; message: string; alertId?: string }> {
     const res = await apiClient.post('/user/alerts/notify', data);
     return res.data;
   },
 
   async testPriceAlert(data: {
     productId: string;
-    email: string;
     userName?: string;
     notifyStock?: boolean;
-  }): Promise<{ success: boolean; message: string }> {
+  }): Promise<{ success: boolean; emailSent?: boolean; message: string }> {
     const res = await apiClient.post('/user/alerts/test-email', data);
     return res.data;
   },
@@ -320,9 +313,8 @@ export const api = {
 
   async testStockAlert(data: {
     productId: string;
-    email: string;
     userName?: string;
-  }): Promise<{ success: boolean; message: string }> {
+  }): Promise<{ success: boolean; emailSent?: boolean; message: string }> {
     const res = await apiClient.post('/user/alerts/test-stock-email', data);
     return res.data;
   },
@@ -355,7 +347,7 @@ export const api = {
     return res.data;
   },
 
-  async changePassword(data: { currentPassword: string; newPassword: string }): Promise<void> {
+  async changePassword(data: { currentPassword?: string; newPassword: string }): Promise<void> {
     await apiClient.put('/user/password', data);
   },
 

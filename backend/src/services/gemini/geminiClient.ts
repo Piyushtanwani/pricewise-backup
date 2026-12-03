@@ -3,6 +3,10 @@ import { env } from '../../config/env';
 
 let aiInstance: GoogleGenAI | null = null;
 
+export const setGeminiClientForTesting = (mockClient: GoogleGenAI | null): void => {
+  aiInstance = mockClient;
+};
+
 export const getGeminiClient = (): GoogleGenAI => {
   if (!env.gemini.apiKey) {
     throw new Error('GEMINI_API_KEY is not configured in backend environment.');

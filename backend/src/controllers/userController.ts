@@ -79,16 +79,22 @@ export const changePassword = async (req: Request, res: Response): Promise<void>
   const user = await prisma.user.findUnique({ where: { id: userId } });
   if (!user) throw notFound('User not found');
 
-  const isOauthPlaceholder = user.password === 'GUEST_NO_PASSWORD' || user.password.startsWith('GOOGLE_SSO_');
+  const hasLocalPassword = user.hasPassword !== false && user.password !== 'GUEST_NO_PASSWORD';
 
-  if (!isOauthPlaceholder) {
+  if (hasLocalPassword) {
     const currentPassword = requireString(req.body, 'currentPassword');
     if (!(await bcrypt.compare(currentPassword, user.password))) {
       throw new HttpError(400, 'Current password is incorrect');
     }
   }
 
-  await prisma.user.update({ where: { id: userId }, data: { password: await bcrypt.hash(newPassword, 10) } });
+  await prisma.user.update({
+    where: { id: userId },
+    data: {
+      password: await bcrypt.hash(newPassword, 10),
+      hasPassword: true,
+    },
+  });
   res.status(204).end();
 };
 
@@ -226,20 +232,23 @@ const upsertAlert = async (
   channels: { notifyEmail?: boolean; notifyInApp?: boolean; notifyPush?: boolean; notifyStock?: boolean },
   initialStockStatus?: 'IN_STOCK' | 'OUT_OF_STOCK',
 ) => {
-  const existing = await prisma.alert.findFirst({ where: { userId, productId, isActive: true } });
-  const alertData: Record<string, unknown> = {
-    targetPrice,
-    triggeredAt: null,
-    lastNotifiedPrice: null,
-    ...channels,
-  };
-  if (initialStockStatus !== undefined) {
-    alertData.lastStockStatus = initialStockStatus;
-  }
-  const alert = existing
-    ? await prisma.alert.update({ where: { id: existing.id }, data: alertData })
-    : await prisma.alert.create({ data: { userId, productId, ...alertData } as any });
-  return { alert, created: !existing };
+  return prisma.$transaction(async (tx) => {
+    const existing = await tx.alert.findFirst({ where: { userId, productId, isActive: true } });
+    const alertData: Record<string, unknown> = {
+      targetPrice,
+      notifyPrice: true,
+      triggeredAt: null,
+      lastNotifiedPrice: null,
+      ...channels,
+    };
+    if (initialStockStatus !== undefined && (!existing || existing.lastStockStatus === null)) {
+      alertData.lastStockStatus = initialStockStatus;
+    }
+    const alert = existing
+      ? await tx.alert.update({ where: { id: existing.id }, data: alertData })
+      : await tx.alert.create({ data: { userId, productId, ...alertData } as any });
+    return { alert, created: !existing };
+  });
 };
 
 export const addToWatchlist = async (req: Request, res: Response): Promise<void> => {
@@ -540,11 +549,21 @@ export const setPriceNotification = async (req: Request, res: Response): Promise
   if (!user) {
     throw new HttpError(401, 'Authentication required to set price alerts.');
   }
+  if (user.isBanned) {
+    throw new HttpError(403, 'Account suspended.');
+  }
 
-  const email = req.body?.email ? requireEmail(req.body, 'email') : user.email;
+  if (req.body?.email !== undefined && req.body.email !== null && String(req.body.email).trim() !== '') {
+    const requestedEmail = requireEmail(req.body, 'email').toLowerCase();
+    if (requestedEmail !== user.email.toLowerCase()) {
+      throw new HttpError(403, 'Notifications can only be sent to your own account email address.');
+    }
+  }
+
+  const email = user.email;
   const targetPrice = requirePositiveNumber(req.body, 'targetPrice');
   const product = await requireProduct(req.body?.productId);
-  const userName = optionalString(req.body, 'userName') || user.name || 'Shopper';
+  const userName = user.name || optionalString(req.body, 'userName') || 'Shopper';
 
   const stores = product.stores ?? [];
   const hasInStock = stores.some((s) => s.stockStatus === 'IN_STOCK');
@@ -580,28 +599,54 @@ export const setPriceNotification = async (req: Request, res: Response): Promise
   const productUrl =
     bestListing?.productUrl && isValidHttpUrl(bestListing.productUrl) ? bestListing.productUrl : canonicalProductUrl;
 
-  const emailResult = await sendPriceAlertConfirmationEmail({
-    email,
-    userName,
-    productName: product.name,
-    brand: product.brand,
-    currentPrice: product.bestPrice,
-    targetPrice,
-    bestStore: bestStoreName,
-    productUrl,
-    imageUrl: product.imageUrl || undefined,
-  });
+  let emailResult: { success: boolean; error?: string; messageId?: string } = { success: false };
+  try {
+    emailResult = await sendPriceAlertConfirmationEmail({
+      email,
+      userName,
+      productName: product.name,
+      brand: product.brand,
+      currentPrice: product.bestPrice,
+      targetPrice,
+      bestStore: bestStoreName,
+      productUrl,
+      imageUrl: product.imageUrl || undefined,
+    });
+  } catch (err: any) {
+    console.warn('[UserController] Price alert confirmation email threw:', err?.message || err);
+    emailResult = { success: false, error: err?.message || 'Email delivery failed' };
+  }
 
+  const emailSent = Boolean(emailResult?.success);
   res.status(200).json({
     success: true,
-    message: `Price alert activated! Confirmation email sent to ${email}.`,
+    emailSent,
+    message: emailSent
+      ? `Price alert activated! Confirmation email accepted for delivery to ${email}.`
+      : `Price alert activated, but confirmation email could not be sent (${emailResult?.error || 'email service unavailable'}).`,
     alertId: alert.id,
     emailResult,
   });
 };
 
 export const testPriceAlertEmail = async (req: Request, res: Response): Promise<void> => {
-  const email = requireEmail(req.body, 'email');
+  const userId = currentUserId(req);
+  const user = await prisma.user.findUnique({ where: { id: userId } });
+  if (!user) {
+    throw new HttpError(401, 'Authentication required to send test alert emails.');
+  }
+  if (user.isBanned) {
+    throw new HttpError(403, 'Account suspended.');
+  }
+
+  if (req.body?.email !== undefined && req.body.email !== null && String(req.body.email).trim() !== '') {
+    const requestedEmail = requireEmail(req.body, 'email').toLowerCase();
+    if (requestedEmail !== user.email.toLowerCase()) {
+      throw new HttpError(403, 'Test alert emails can only be sent to your own account email address.');
+    }
+  }
+
+  const email = user.email;
   const product = await requireProduct(req.body?.productId);
 
   if (isSyntheticProduct(product)) {
@@ -636,7 +681,7 @@ export const testPriceAlertEmail = async (req: Request, res: Response): Promise<
 
   const result = await sendPriceDropAlertEmail({
     email,
-    userName: optionalString(req.body, 'userName') || 'Shopper',
+    userName: user.name || 'Shopper',
     productName: product.name,
     brand: product.brand,
     previousPrice,
@@ -652,7 +697,7 @@ export const testPriceAlertEmail = async (req: Request, res: Response): Promise<
     throw new HttpError(400, result.error || 'Failed to send price drop alert email');
   }
 
-  res.json({ success: true, message: `Test price drop alert email sent to ${email}`, result });
+  res.json({ success: true, emailSent: true, message: `Test price drop alert email accepted for delivery to ${email}`, result });
 };
 
 
@@ -660,6 +705,7 @@ export const setStockNotification = async (req: Request, res: Response): Promise
   const userId = currentUserId(req);
   const user = await prisma.user.findUnique({ where: { id: userId } });
   if (!user) throw new HttpError(401, 'Authentication required to set stock alerts.');
+  if (user.isBanned) throw new HttpError(403, 'Account suspended.');
 
   const product = await requireProduct(req.body?.productId);
   const notifyStock = optionalBoolean(req.body, 'notifyStock') ?? true;
@@ -667,18 +713,34 @@ export const setStockNotification = async (req: Request, res: Response): Promise
   const hasInStock = stores.some((s) => s.stockStatus === 'IN_STOCK');
   const currentStockStatus = hasInStock ? 'IN_STOCK' : 'OUT_OF_STOCK';
 
-  const fallbackPrice = product.bestPrice && product.bestPrice > 0 ? product.bestPrice : 1;
-  const { alert } = await upsertAlert(
-    userId,
-    product.id,
-    fallbackPrice,
-    {
-      notifyEmail: true,
-      notifyInApp: true,
-      notifyStock,
-    },
-    currentStockStatus,
-  );
+  const alert = await prisma.$transaction(async (tx) => {
+    const existing = await tx.alert.findFirst({ where: { userId, productId: product.id, isActive: true } });
+
+    if (existing) {
+      // Update ONLY stock-specific fields; preserve targetPrice, notifyPrice, triggeredAt, lastNotifiedPrice
+      return tx.alert.update({
+        where: { id: existing.id },
+        data: {
+          notifyStock,
+          ...(existing.lastStockStatus === null ? { lastStockStatus: currentStockStatus } : {}),
+        },
+      });
+    }
+
+    // Create a stock-only alert without unintentionally activating price alerts
+    return tx.alert.create({
+      data: {
+        userId,
+        productId: product.id,
+        targetPrice: 0,
+        notifyPrice: false,
+        notifyEmail: true,
+        notifyInApp: true,
+        notifyStock,
+        lastStockStatus: currentStockStatus,
+      },
+    });
+  });
 
   await prisma.watchlist.upsert({
     where: { userId_productId: { userId, productId: product.id } },
@@ -698,7 +760,23 @@ export const setStockNotification = async (req: Request, res: Response): Promise
 };
 
 export const testBackInStockEmail = async (req: Request, res: Response): Promise<void> => {
-  const email = requireEmail(req.body, 'email');
+  const userId = currentUserId(req);
+  const user = await prisma.user.findUnique({ where: { id: userId } });
+  if (!user) {
+    throw new HttpError(401, 'Authentication required to send test stock alert emails.');
+  }
+  if (user.isBanned) {
+    throw new HttpError(403, 'Account suspended.');
+  }
+
+  if (req.body?.email !== undefined && req.body.email !== null && String(req.body.email).trim() !== '') {
+    const requestedEmail = requireEmail(req.body, 'email').toLowerCase();
+    if (requestedEmail !== user.email.toLowerCase()) {
+      throw new HttpError(403, 'Test alert emails can only be sent to your own account email address.');
+    }
+  }
+
+  const email = user.email;
   const product = await requireProduct(req.body?.productId);
 
   const bestListing = product.stores?.find((s) => s.storeId === product.bestStoreId) || product.stores?.[0];
@@ -711,7 +789,7 @@ export const testBackInStockEmail = async (req: Request, res: Response): Promise
 
   const result = await sendBackInStockAlertEmail({
     email,
-    userName: optionalString(req.body, 'userName') || 'Shopper',
+    userName: user.name || 'Shopper',
     productName: product.name,
     brand: product.brand,
     currentPrice: product.bestPrice ?? 0,
@@ -724,5 +802,5 @@ export const testBackInStockEmail = async (req: Request, res: Response): Promise
     throw new HttpError(400, result.error || 'Failed to send back-in-stock alert email');
   }
 
-  res.json({ success: true, message: `Test back-in-stock email sent to ${email}`, result });
+  res.json({ success: true, emailSent: true, message: `Test back-in-stock email accepted for delivery to ${email}`, result });
 };

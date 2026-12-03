@@ -1,13 +1,9 @@
-import { useEffect } from "react"
+import { lazy, Suspense, useEffect } from "react"
 import { createBrowserRouter, Outlet, useLocation } from "react-router"
 import Navbar from "../components/layout/Navbar"
 import Home from "../pages/Home"
 import Discover from "../pages/Discover"
 import Search from "../pages/Search"
-import ProductDetail from "../pages/ProductDetail"
-import Compare from "../pages/Compare"
-import PriceIntelligence from "../pages/PriceIntelligence"
-import AIAssistant from "../pages/AIAssistant"
 import ForYou from "../pages/ForYou"
 import Wishlist from "../pages/Wishlist"
 import Watchlist from "../pages/Watchlist"
@@ -15,10 +11,24 @@ import Alerts from "../pages/Alerts"
 import Profile from "../pages/Profile"
 import Settings from "../pages/Settings"
 import Login from "../pages/Login"
-import Admin from "../pages/Admin"
 
 import FloatingAssistantButton from "../components/ui/FloatingAssistantButton"
 import Footer from "../components/layout/Footer"
+
+// Lazy-load heavy secondary routes (Admin Console, AI Assistant, Analytics, Compare, ProductDetail)
+const ProductDetail = lazy(() => import("../pages/ProductDetail"))
+const Compare = lazy(() => import("../pages/Compare"))
+const PriceIntelligence = lazy(() => import("../pages/PriceIntelligence"))
+const AIAssistant = lazy(() => import("../pages/AIAssistant"))
+const Admin = lazy(() => import("../pages/Admin"))
+
+function RouteFallback() {
+  return (
+    <div className="min-h-[60vh] flex items-center justify-center">
+      <div className="w-8 h-8 border-2 border-indigo-600 border-t-transparent rounded-full animate-spin" />
+    </div>
+  )
+}
 
 function ScrollToTop() {
   const { pathname } = useLocation()
@@ -34,7 +44,9 @@ function Root() {
       <ScrollToTop />
       <Navbar />
       <main className="flex-1 pb-16 lg:pb-0">
-        <Outlet />
+        <Suspense fallback={<RouteFallback />}>
+          <Outlet />
+        </Suspense>
       </main>
       <Footer />
       <FloatingAssistantButton />

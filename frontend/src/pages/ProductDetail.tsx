@@ -1,7 +1,7 @@
 import { useState, useEffect } from "react"
 import { useParams, useNavigate } from "react-router"
 import {
-  Star, Heart, Bell, GitCompare, ExternalLink, Sparkles,
+  Star, Heart, Bell, ExternalLink, Sparkles,
   CheckCircle, ChevronRight, Info, Loader2, RefreshCw,
   AlertTriangle, TrendingUp, Tag, ChevronDown, ChevronUp
 } from "lucide-react"
@@ -14,6 +14,7 @@ import ProductCard from "../components/ui/ProductCard"
 import CompareButton from "../components/ui/CompareButton"
 import PriceAlertModal from "../components/ui/PriceAlertModal"
 import { api, apiClient } from "../services/api"
+import { buildBuyRedirectUrl, isSafeHttpUrl } from "../utils/urlHelpers"
 import { useAuth } from "../context/AuthContext"
 import type {
   Product,
@@ -290,7 +291,6 @@ export default function ProductDetail() {
 
   const stats = detail.stats
   const verdict = detail.verdict
-  const insights = detail.insights || []
 
   // Real dynamic AI recommendation & confidence derived directly from ML service or live series
   const effectiveRecommendation: 'BUY' | 'WAIT' | 'MONITOR' = (
@@ -458,31 +458,34 @@ export default function ProductDetail() {
   const calcHighest = historyPrices.length > 0 ? Math.max(...historyPrices, selectedCurrentPrice) : highestPrice
   const calcAvg = historyPrices.length > 0 ? Math.round(historyPrices.reduce((a, b) => a + b, 0) / historyPrices.length) : avgPrice
 
-  const chartPredictionData = prediction.length > 0
-    ? prediction
-    : [
-        { date: "Current", price: product.bestPrice, predicted: product.bestPrice, upper: product.bestPrice, lower: product.bestPrice },
-        { date: "7 Days", price: null, predicted: Math.round(product.bestPrice * 0.98), upper: Math.round(product.bestPrice * 1.02), lower: Math.round(product.bestPrice * 0.95) },
-        { date: "30 Days", price: null, predicted: Math.round(product.bestPrice * 0.96), upper: Math.round(product.bestPrice * 1.03), lower: Math.round(product.bestPrice * 0.92) },
-      ]
+  const chartPredictionData = prediction.length > 0 ? prediction : []
 
   const isDirectProductUrl = (url?: string | null) => {
-    if (!url) return false
-    return (
-      (url.includes("flipkart.com") && (url.includes("/p/") || url.includes("pid="))) ||
-      (url.includes("amazon.in") && (url.includes("/dp/") || url.includes("/gp/product/"))) ||
-      (url.includes("croma.com") && url.includes("/p/")) ||
-      (url.includes("reliancedigital.in") && url.includes("/p/")) ||
-      (url.includes("vijaysales.com") && !url.includes("/search"))
-    )
+    if (!isSafeHttpUrl(url)) return false
+    try {
+      const parsed = new URL(url!.trim())
+      const host = parsed.hostname.toLowerCase()
+      const pathAndQuery = `${parsed.pathname}${parsed.search}`.toLowerCase()
+      return (
+        ((host === "flipkart.com" || host.endsWith(".flipkart.com")) &&
+          (pathAndQuery.includes("/p/") || pathAndQuery.includes("pid="))) ||
+        ((host === "amazon.in" || host.endsWith(".amazon.in")) &&
+          (pathAndQuery.includes("/dp/") || pathAndQuery.includes("/gp/product/"))) ||
+        ((host === "croma.com" || host.endsWith(".croma.com")) && pathAndQuery.includes("/p/")) ||
+        ((host === "reliancedigital.in" || host.endsWith(".reliancedigital.in")) && pathAndQuery.includes("/p/")) ||
+        ((host === "vijaysales.com" || host.endsWith(".vijaysales.com")) && !pathAndQuery.includes("/search"))
+      )
+    } catch {
+      return false
+    }
   }
 
   const getDirectBuyUrl = (storeRow?: StorePriceRow) => {
-    const apiBase = apiClient.defaults.baseURL || '/api'
-    const storeParam = storeRow?.store ? `?store=${encodeURIComponent(storeRow.store)}` : ""
+    const apiBase = apiClient.defaults.baseURL || "/api"
+    const fallbackRedirect = buildBuyRedirectUrl(product.id, storeRow?.store, apiBase)
 
-    if (storeRow?.url) {
-      let finalUrl = storeRow.url
+    if (storeRow?.url && isSafeHttpUrl(storeRow.url)) {
+      let finalUrl = storeRow.url.trim()
       // Auto-correct path-based Vijay Sales search URLs to prevent 404
       if (finalUrl.includes("vijaysales.com/search/") && !finalUrl.includes("?q=")) {
         const rawQ = finalUrl.replace(/^https?:\/\/(?:www\.)?vijaysales\.com\/search\//i, "")
@@ -490,23 +493,30 @@ export default function ProductDetail() {
       }
 
       // If it's a verified direct product page (not a search or Google link), open directly
-      if (
-        isDirectProductUrl(finalUrl) &&
-        !finalUrl.includes("google.") &&
-        !finalUrl.includes("/search") &&
-        !finalUrl.includes("/s?") &&
-        !finalUrl.includes("/s/") &&
-        !finalUrl.includes("smartprix.com") &&
-        !finalUrl.includes("linkredirect.in")
-      ) {
-        return finalUrl
+      try {
+        const parsed = new URL(finalUrl)
+        const host = parsed.hostname.toLowerCase()
+        const pathAndQuery = `${parsed.pathname}${parsed.search}`.toLowerCase()
+        if (
+          isDirectProductUrl(finalUrl) &&
+          !host.includes("google.") &&
+          !pathAndQuery.includes("/search") &&
+          !pathAndQuery.includes("/s?") &&
+          !pathAndQuery.includes("/s/") &&
+          !host.endsWith("smartprix.com") &&
+          !host.endsWith("linkredirect.in")
+        ) {
+          return finalUrl
+        }
+      } catch {
+        return fallbackRedirect
       }
 
       // For tracking links, Google search links, or store search queries, route through backend dynamic resolver
-      return `${apiBase}/products/${product.id}/buy${storeParam}`
+      return fallbackRedirect
     }
 
-    return `${apiBase}/products/${product.id}/buy${storeParam}`
+    return fallbackRedirect
   }
 
   const currentModalItem = modalProduct || product
@@ -575,7 +585,7 @@ export default function ProductDetail() {
 
   return (
     <div className="min-h-screen bg-[#f4f6fb] pt-14">
-      <div className="max-w-[1440px] mx-auto px-6 py-6">
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-4 sm:py-6">
         {/* Breadcrumb */}
         <nav className="flex items-center gap-1.5 text-xs text-slate-500 mb-6">
           {["Home", product.category || "Mobiles", product.brand, product.name].map((crumb, i, arr) => (
@@ -596,11 +606,11 @@ export default function ProductDetail() {
         </nav>
 
         {/* Main product section */}
-        <div className="grid lg:grid-cols-5 gap-8 mb-8">
+        <div className="grid lg:grid-cols-5 gap-6 sm:gap-8 mb-8">
           {/* Images */}
           <div className="lg:col-span-2">
             <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden mb-3 shadow-sm">
-              <div className="aspect-square p-8 flex items-center justify-center bg-slate-50">
+              <div className="aspect-[4/3] sm:aspect-square p-4 sm:p-8 flex items-center justify-center bg-slate-50">
                 <img
                   src={(() => {
                     if (product.image) {
@@ -1219,6 +1229,7 @@ export default function ProductDetail() {
                 <p className="text-xs text-amber-700">Trend forecasts are calculated via deterministic linear regression over verified historical price observations. Not a guaranteed future price.</p>
               </div>
               <div>
+                {chartPredictionData.length > 0 ? (
                 <ResponsiveContainer width="100%" height={256}>
                   <AreaChart data={chartPredictionData}>
                     <defs>
@@ -1245,6 +1256,15 @@ export default function ProductDetail() {
                     <Area type="monotone" dataKey="predicted" stroke="#4f46e5" fill="none" strokeWidth={2} strokeDasharray="5 3" dot={{ r: 4, fill: "#4f46e5" }} name="Predicted price" />
                   </AreaChart>
                 </ResponsiveContainer>
+                ) : (
+                  <div className="h-[256px] flex flex-col items-center justify-center text-center bg-slate-50 rounded-xl border border-dashed border-slate-200 px-4">
+                    <Info size={20} className="text-slate-400 mb-2" />
+                    <p className="text-sm font-semibold text-slate-700">Insufficient Historical Data for Forecast</p>
+                    <p className="text-xs text-slate-500 mt-1 max-w-md">
+                      We need additional verified price observations before generating a reliable AI forecast for this product.
+                    </p>
+                  </div>
+                )}
               </div>
             </>
           )}

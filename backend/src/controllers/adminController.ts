@@ -14,6 +14,8 @@ import { refreshProductAggregates, resolveProductImageUrl } from '../services/pr
 import { checkActivePriceAlerts } from '../services/priceAlertMonitorService';
 import { getSchedulerState } from '../jobs/priceAlertScheduler';
 import { NotificationJobStatus } from '../generated/prisma';
+import { isSafeHttpUrl, sanitizeRetailerUrl } from '../utils/urlSanitizer';
+import { invalidateProductCaches } from './productController';
 
 // -----------------------------------------------------------------------------
 // 1. REPORTS & ANALYTICS
@@ -257,73 +259,174 @@ export const getAdminProductById = async (req: Request, res: Response): Promise<
   });
 };
 
+interface ValidatedStoreInput {
+  storeName: string;
+  storeSlug: string;
+  currentPrice: number;
+  mrp?: number;
+  productUrl: string;
+  stockStatus: 'IN_STOCK' | 'LIMITED' | 'OUT_OF_STOCK';
+}
+
+const parsePositiveFiniteNumber = (val: unknown, field: string): number => {
+  if (typeof val === 'string' && val.trim() === '') {
+    throw badRequest(`${field} must be a positive number`);
+  }
+  const n = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(n) || n <= 0) {
+    throw badRequest(`${field} must be a positive finite number`);
+  }
+  return n;
+};
+
+const validateAdminStores = (rawStores: unknown, productName: string, fallbackMrp?: number): ValidatedStoreInput[] => {
+  if (rawStores === undefined) return [];
+  if (!Array.isArray(rawStores)) {
+    throw badRequest('stores must be an array');
+  }
+
+  const seenSlugs = new Set<string>();
+  const validated: ValidatedStoreInput[] = [];
+
+  for (let i = 0; i < rawStores.length; i++) {
+    const st = rawStores[i];
+    if (!st || typeof st !== 'object') {
+      throw badRequest(`stores[${i}] must be an object`);
+    }
+
+    const rawName = String(st.storeName ?? st.store ?? '').trim();
+    if (!rawName) {
+      throw badRequest(`stores[${i}].storeName is required`);
+    }
+
+    const storeSlug = rawName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+    if (!storeSlug) {
+      throw badRequest(`stores[${i}].storeName is invalid`);
+    }
+    if (seenSlugs.has(storeSlug)) {
+      throw badRequest(`Duplicate store entry for "${rawName}"`);
+    }
+    seenSlugs.add(storeSlug);
+
+    const currentPrice = parsePositiveFiniteNumber(st.currentPrice, `stores[${i}].currentPrice`);
+    let storeMrp: number | undefined;
+    if (st.mrp !== undefined && st.mrp !== null && st.mrp !== '') {
+      storeMrp = parsePositiveFiniteNumber(st.mrp, `stores[${i}].mrp`);
+    } else if (fallbackMrp && fallbackMrp > 0) {
+      storeMrp = fallbackMrp;
+    }
+
+    let productUrl = `https://www.google.com/search?q=${encodeURIComponent(productName)}`;
+    if (st.productUrl !== undefined && st.productUrl !== null && String(st.productUrl).trim() !== '') {
+      const rawUrl = String(st.productUrl).trim();
+      if (!isSafeHttpUrl(rawUrl)) {
+        throw badRequest(`stores[${i}].productUrl must be a valid HTTP or HTTPS URL`);
+      }
+      const sanitized = sanitizeRetailerUrl(rawUrl, rawName);
+      if (!sanitized) {
+        throw badRequest(`stores[${i}].productUrl is invalid`);
+      }
+      productUrl = sanitized;
+    }
+
+    const rawStock = String(st.stockStatus || 'IN_STOCK').toUpperCase();
+    if (!['IN_STOCK', 'LIMITED', 'OUT_OF_STOCK'].includes(rawStock)) {
+      throw badRequest(`stores[${i}].stockStatus must be IN_STOCK, LIMITED, or OUT_OF_STOCK`);
+    }
+
+    validated.push({
+      storeName: rawName,
+      storeSlug,
+      currentPrice,
+      mrp: storeMrp,
+      productUrl,
+      stockStatus: rawStock as 'IN_STOCK' | 'LIMITED' | 'OUT_OF_STOCK',
+    });
+  }
+
+  return validated;
+};
+
 export const createAdminProduct = async (req: Request, res: Response): Promise<void> => {
   const name = requireString(req.body, 'name', { min: 2, max: 200 });
   const brand = requireString(req.body, 'brand', { min: 2, max: 80 });
   const category = optionalString(req.body, 'category') || 'Mobiles';
   const imageUrl = optionalString(req.body, 'imageUrl');
-  const mrp = optionalNumber(req.body, 'mrp');
+  if (imageUrl && !isSafeHttpUrl(imageUrl)) {
+    throw badRequest('imageUrl must be a valid HTTP or HTTPS URL');
+  }
+
+  const mrpRaw = req.body?.mrp;
+  let mrp: number | undefined;
+  if (mrpRaw !== undefined && mrpRaw !== null && mrpRaw !== '') {
+    mrp = parsePositiveFiniteNumber(mrpRaw, 'mrp');
+  }
+
+  const ratingRaw = optionalNumber(req.body, 'rating');
+  if (ratingRaw !== undefined && (!Number.isFinite(ratingRaw) || ratingRaw < 0 || ratingRaw > 5)) {
+    throw badRequest('rating must be between 0 and 5');
+  }
+  const reviewCountRaw = optionalNumber(req.body, 'reviewCount');
+  if (reviewCountRaw !== undefined && (!Number.isInteger(reviewCountRaw) || reviewCountRaw < 0)) {
+    throw badRequest('reviewCount must be a non-negative integer');
+  }
+
   const specs = Array.isArray(req.body?.specs) ? req.body.specs.map(String) : [];
   const techSpecs = typeof req.body?.techSpecs === 'object' && req.body?.techSpecs !== null ? req.body.techSpecs : {};
   const description = optionalString(req.body, 'description');
 
-  // Stores array: [{ storeName: 'Amazon', currentPrice: 50000, productUrl: '...', stockStatus: 'IN_STOCK' }]
-  const storesInput = Array.isArray(req.body?.stores) ? req.body.stores : [];
+  const validatedStores = validateAdminStores(req.body?.stores, name, mrp);
 
-  // 1. Create base product
-  const product = await prisma.product.create({
-    data: {
-      name,
-      brand,
-      category,
-      imageUrl: imageUrl || null,
-      mrp: mrp && mrp > 0 ? mrp : null,
-      specs,
-      techSpecs,
-      description: description || null,
-      rating: 4.5,
-      reviewCount: 50,
-    },
+  const productId = await prisma.$transaction(async (tx) => {
+    const product = await tx.product.create({
+      data: {
+        name,
+        brand,
+        category,
+        imageUrl: imageUrl || null,
+        mrp: mrp ?? null,
+        specs,
+        techSpecs,
+        description: description || null,
+        rating: ratingRaw ?? 0,
+        reviewCount: reviewCountRaw ?? 0,
+      },
+    });
+
+    for (const st of validatedStores) {
+      const store = await tx.store.upsert({
+        where: { slug: st.storeSlug },
+        update: { name: st.storeName },
+        create: { name: st.storeName, slug: st.storeSlug },
+      });
+
+      const storeListing = await tx.productStore.create({
+        data: {
+          productId: product.id,
+          storeId: store.id,
+          currentPrice: st.currentPrice,
+          mrp: st.mrp ?? st.currentPrice,
+          productUrl: st.productUrl,
+          stockStatus: st.stockStatus,
+        },
+      });
+
+      await tx.priceHistory.create({
+        data: {
+          productStoreId: storeListing.id,
+          price: st.currentPrice,
+        },
+      });
+    }
+
+    return product.id;
   });
 
-  // 2. Attach store listings if provided
-  for (const st of storesInput) {
-    const storeName = st.storeName || st.store;
-    if (!storeName || !st.currentPrice) continue;
-
-    const storeSlug = storeName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    const store = await prisma.store.upsert({
-      where: { slug: storeSlug },
-      update: { name: storeName },
-      create: { name: storeName, slug: storeSlug },
-    });
-
-    const currentPrice = Number(st.currentPrice);
-    const storeListing = await prisma.productStore.create({
-      data: {
-        productId: product.id,
-        storeId: store.id,
-        currentPrice,
-        mrp: st.mrp ? Number(st.mrp) : mrp ? mrp : currentPrice,
-        productUrl: st.productUrl || 'https://www.google.com/search?q=' + encodeURIComponent(name),
-        stockStatus: st.stockStatus === 'OUT_OF_STOCK' ? 'OUT_OF_STOCK' : 'IN_STOCK',
-      },
-    });
-
-    // Record initial price history
-    await prisma.priceHistory.create({
-      data: {
-        productStoreId: storeListing.id,
-        price: currentPrice,
-      },
-    });
-  }
-
-  // 3. Recalculate aggregates
-  await refreshProductAggregates(product.id);
+  await refreshProductAggregates(productId);
+  await invalidateProductCaches(productId, name);
 
   const full = await prisma.product.findUniqueOrThrow({
-    where: { id: product.id },
+    where: { id: productId },
     include: { bestStore: true, stores: { include: { store: true } } },
   });
 
@@ -346,79 +449,94 @@ export const updateAdminProduct = async (req: Request, res: Response): Promise<v
   const brand = optionalString(req.body, 'brand');
   const category = optionalString(req.body, 'category');
   const imageUrl = optionalString(req.body, 'imageUrl');
-  const mrp = optionalNumber(req.body, 'mrp');
+  if (imageUrl && !isSafeHttpUrl(imageUrl)) {
+    throw badRequest('imageUrl must be a valid HTTP or HTTPS URL');
+  }
+
+  const mrpRaw = req.body?.mrp;
+  let mrp: number | undefined;
+  if (mrpRaw !== undefined && mrpRaw !== null && mrpRaw !== '') {
+    mrp = parsePositiveFiniteNumber(mrpRaw, 'mrp');
+  }
+
+  const ratingRaw = optionalNumber(req.body, 'rating');
+  if (ratingRaw !== undefined && (!Number.isFinite(ratingRaw) || ratingRaw < 0 || ratingRaw > 5)) {
+    throw badRequest('rating must be between 0 and 5');
+  }
+  const reviewCountRaw = optionalNumber(req.body, 'reviewCount');
+  if (reviewCountRaw !== undefined && (!Number.isInteger(reviewCountRaw) || reviewCountRaw < 0)) {
+    throw badRequest('reviewCount must be a non-negative integer');
+  }
+
   const specs = Array.isArray(req.body?.specs) ? req.body.specs.map(String) : undefined;
   const techSpecs = typeof req.body?.techSpecs === 'object' && req.body?.techSpecs !== null ? req.body.techSpecs : undefined;
   const description = optionalString(req.body, 'description');
 
-  // Update base product
-  await prisma.product.update({
-    where: { id },
-    data: {
-      ...(name ? { name } : {}),
-      ...(brand ? { brand } : {}),
-      ...(category ? { category } : {}),
-      ...(imageUrl !== undefined ? { imageUrl } : {}),
-      ...(mrp !== undefined ? { mrp } : {}),
-      ...(specs !== undefined ? { specs } : {}),
-      ...(techSpecs !== undefined ? { techSpecs } : {}),
-      ...(description !== undefined ? { description } : {}),
-    },
-  });
+  const validatedStores = validateAdminStores(req.body?.stores, name || existing.name, mrp ?? existing.mrp ?? undefined);
 
-  // Update or insert store listings if provided
-  const storesInput = Array.isArray(req.body?.stores) ? req.body.stores : [];
-  for (const st of storesInput) {
-    const storeName = st.storeName || st.store;
-    if (!storeName || st.currentPrice === undefined) continue;
-
-    const storeSlug = storeName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-    const store = await prisma.store.upsert({
-      where: { slug: storeSlug },
-      update: { name: storeName },
-      create: { name: storeName, slug: storeSlug },
+  await prisma.$transaction(async (tx) => {
+    await tx.product.update({
+      where: { id },
+      data: {
+        ...(name ? { name } : {}),
+        ...(brand ? { brand } : {}),
+        ...(category ? { category } : {}),
+        ...(imageUrl !== undefined ? { imageUrl: imageUrl || null } : {}),
+        ...(mrp !== undefined ? { mrp } : {}),
+        ...(ratingRaw !== undefined ? { rating: ratingRaw } : {}),
+        ...(reviewCountRaw !== undefined ? { reviewCount: reviewCountRaw } : {}),
+        ...(specs !== undefined ? { specs } : {}),
+        ...(techSpecs !== undefined ? { techSpecs } : {}),
+        ...(description !== undefined ? { description } : {}),
+      },
     });
 
-    const currentPrice = Number(st.currentPrice);
-    const existingListing = existing.stores.find((s) => s.storeId === store.id);
-
-    if (existingListing) {
-      const priceChanged = existingListing.currentPrice !== currentPrice;
-      await prisma.productStore.update({
-        where: { id: existingListing.id },
-        data: {
-          currentPrice,
-          mrp: st.mrp ? Number(st.mrp) : existingListing.mrp,
-          productUrl: st.productUrl || existingListing.productUrl,
-          stockStatus: st.stockStatus || existingListing.stockStatus,
-          lastCheckedAt: new Date(),
-        },
+    for (const st of validatedStores) {
+      const store = await tx.store.upsert({
+        where: { slug: st.storeSlug },
+        update: { name: st.storeName },
+        create: { name: st.storeName, slug: st.storeSlug },
       });
 
-      if (priceChanged) {
-        await prisma.priceHistory.create({
-          data: { productStoreId: existingListing.id, price: currentPrice },
+      const existingListing = existing.stores.find((s) => s.storeId === store.id);
+      if (existingListing) {
+        const priceChanged = existingListing.currentPrice !== st.currentPrice;
+        await tx.productStore.update({
+          where: { id: existingListing.id },
+          data: {
+            currentPrice: st.currentPrice,
+            mrp: st.mrp ?? existingListing.mrp,
+            productUrl: st.productUrl,
+            stockStatus: st.stockStatus,
+            lastCheckedAt: new Date(),
+          },
+        });
+
+        if (priceChanged) {
+          await tx.priceHistory.create({
+            data: { productStoreId: existingListing.id, price: st.currentPrice },
+          });
+        }
+      } else {
+        const createdListing = await tx.productStore.create({
+          data: {
+            productId: id,
+            storeId: store.id,
+            currentPrice: st.currentPrice,
+            mrp: st.mrp ?? st.currentPrice,
+            productUrl: st.productUrl,
+            stockStatus: st.stockStatus,
+          },
+        });
+        await tx.priceHistory.create({
+          data: { productStoreId: createdListing.id, price: st.currentPrice },
         });
       }
-    } else {
-      const createdListing = await prisma.productStore.create({
-        data: {
-          productId: id,
-          storeId: store.id,
-          currentPrice,
-          mrp: st.mrp ? Number(st.mrp) : currentPrice,
-          productUrl: st.productUrl || 'https://www.google.com/search?q=' + encodeURIComponent(name || existing.name),
-          stockStatus: st.stockStatus || 'IN_STOCK',
-        },
-      });
-      await prisma.priceHistory.create({
-        data: { productStoreId: createdListing.id, price: currentPrice },
-      });
     }
-  }
+  });
 
-  // Recalculate best price and store
   await refreshProductAggregates(id);
+  await invalidateProductCaches(id, name || existing.name);
 
   const updated = await prisma.product.findUniqueOrThrow({
     where: { id },
@@ -440,7 +558,6 @@ export const deleteAdminProduct = async (req: Request, res: Response): Promise<v
   });
   if (!existing) throw notFound('Product not found');
 
-  // Cascade cleanup for relations
   await prisma.$transaction(async (tx) => {
     await tx.notificationJob.deleteMany({ where: { productId: id } });
     await tx.notification.deleteMany({ where: { productId: id } });
@@ -451,6 +568,8 @@ export const deleteAdminProduct = async (req: Request, res: Response): Promise<v
     await tx.productStore.deleteMany({ where: { productId: id } });
     await tx.product.delete({ where: { id } });
   });
+
+  await invalidateProductCaches(id, existing.name);
 
   res.json({
     success: true,

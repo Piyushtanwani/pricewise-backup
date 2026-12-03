@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react"
 import { Link, useNavigate } from "react-router"
-import { Heart, Bell, ListChecks, Settings, Star, TrendingDown, BarChart2, Sparkles, Loader2, User as UserIcon, LogIn } from "lucide-react"
+import { Heart, Bell, ListChecks, Settings, Star, TrendingDown, Sparkles, Loader2, User as UserIcon, LogIn } from "lucide-react"
 import { useAuth } from "../context/AuthContext"
 import { api } from "../services/api"
 import type { Product } from "../types/product"

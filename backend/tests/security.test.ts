@@ -24,7 +24,7 @@ test('securityHeaders sets expected security headers', () => {
   assert.equal(headers['Permissions-Policy'], 'camera=(), microphone=(), geolocation=()');
 });
 
-test('createRateLimiter enforces request limits and sets rate limit headers', () => {
+test('createRateLimiter enforces request limits and sets rate limit headers', async () => {
   const limiter = createRateLimiter({
     windowMs: 60 * 1000,
     maxRequests: 3,
@@ -32,14 +32,15 @@ test('createRateLimiter enforces request limits and sets rate limit headers', ()
   });
 
   const ip = '192.168.1.100';
-  const makeReq = () => {
+  const makeReq = async () => {
     const headers: Record<string, any> = {};
     let status = 200;
     let body: any = null;
     let nextCalled = false;
 
     const req: Partial<Request> = {
-      headers: { 'x-forwarded-for': ip },
+      ip,
+      headers: {},
       socket: { remoteAddress: ip } as any,
     };
     const res: Partial<Response> = {
@@ -49,28 +50,28 @@ test('createRateLimiter enforces request limits and sets rate limit headers', ()
     };
     const next: NextFunction = () => { nextCalled = true; };
 
-    limiter(req as Request, res as Response, next);
+    await limiter(req as Request, res as Response, next);
     return { status, body, headers, nextCalled };
   };
 
   // Request 1: Allowed
-  const r1 = makeReq();
+  const r1 = await makeReq();
   assert.equal(r1.nextCalled, true);
   assert.equal(r1.status, 200);
   assert.equal(r1.headers['X-RateLimit-Remaining'], 2);
 
   // Request 2: Allowed
-  const r2 = makeReq();
+  const r2 = await makeReq();
   assert.equal(r2.nextCalled, true);
   assert.equal(r2.headers['X-RateLimit-Remaining'], 1);
 
   // Request 3: Allowed
-  const r3 = makeReq();
+  const r3 = await makeReq();
   assert.equal(r3.nextCalled, true);
   assert.equal(r3.headers['X-RateLimit-Remaining'], 0);
 
   // Request 4: Blocked with 429
-  const r4 = makeReq();
+  const r4 = await makeReq();
   assert.equal(r4.nextCalled, false);
   assert.equal(r4.status, 429);
   assert.deepEqual(r4.body, { message: 'Rate limit exceeded' });

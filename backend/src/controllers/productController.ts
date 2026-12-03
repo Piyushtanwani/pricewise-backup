@@ -114,6 +114,26 @@ export const getCatalogMeta = async (_req: Request, res: Response): Promise<void
 // Lightweight TTL cache for product details (15s TTL for fresh stock & prices)
 const productDetailCache = new Map<string, { data: any; expiry: number }>();
 
+/**
+ * Centralized cache invalidation across in-process and distributed Redis caches
+ * whenever a product or its store listings change.
+ */
+export async function invalidateProductCaches(productId: string, productName?: string): Promise<void> {
+  productDetailCache.delete(productId);
+  await Promise.allSettled([
+    livePriceCache.del(`live_offers:${productId}`),
+    livePriceCache.invalidatePattern('products:*'),
+    livePriceCache.invalidatePattern('market_intelligence:*'),
+    ...(productName
+      ? [
+          livePriceCache.del(
+            `serp_live::${productName.replace(/\(.*?\)/g, '').replace(/\b5g\b/gi, '').trim().toLowerCase()}::`,
+          ),
+        ]
+      : [livePriceCache.invalidatePattern('serp_live::*')]),
+  ]);
+}
+
 export const getProduct = async (req: Request, res: Response): Promise<void> => {
   const productId = String(req.params.id);
   const now = Date.now();
@@ -772,7 +792,7 @@ export const compareProducts = async (req: Request, res: Response): Promise<void
  * Asynchronously refreshes real-time stock and pricing in the background upon store redirection,
  * without blocking or delaying the user's outgoing navigation flow.
  */
-async function refreshStockAndPriceAsync(
+export async function refreshStockAndPriceAsync(
   productId: string,
   listingId: string | undefined,
   directUrl: string,
@@ -780,33 +800,62 @@ async function refreshStockAndPriceAsync(
   productName: string,
   basePrice?: number | null,
   targetSpecs?: TargetSpecs,
-): Promise<void> {
-  if (!listingId || !directUrl) return;
+  productCategory?: string | null,
+): Promise<{ priceUpdated: boolean; stockUpdated: boolean }> {
+  if (!listingId || !directUrl) return { priceUpdated: false, stockUpdated: false };
 
   try {
     const scraped = await scrapeLiveStoreListing(directUrl, storeName, productName, basePrice, targetSpecs);
-    if (!scraped) return;
+    if (!scraped) return { priceUpdated: false, stockUpdated: false };
 
     const cleanPrice = scraped.price ? parsePrice(scraped.price) : 0;
-    const now = new Date();
+    const baseline = typeof basePrice === 'number' && basePrice > 0 ? basePrice : null;
+    const isPriceValid =
+      Number.isFinite(cleanPrice) &&
+      cleanPrice > 0 &&
+      isPriceWithinSanityBounds(cleanPrice, baseline, 3000, productCategory || undefined);
 
-    await prisma.productStore.update({
-      where: { id: listingId },
-      data: {
-        ...(cleanPrice > 0 ? { currentPrice: cleanPrice } : {}),
-        stockStatus: scraped.stockStatus,
-        lastCheckedAt: now,
-      },
+    const now = new Date();
+    const { priceUpdated, stockUpdated } = await prisma.$transaction(async (tx) => {
+      const existing = await tx.productStore.findUnique({
+        where: { id: listingId },
+        select: { currentPrice: true, stockStatus: true },
+      });
+      if (!existing) return { priceUpdated: false, stockUpdated: false };
+
+      const shouldUpdatePrice = isPriceValid && existing.currentPrice !== cleanPrice;
+      const shouldUpdateStock = existing.stockStatus !== scraped.stockStatus;
+
+      await tx.productStore.update({
+        where: { id: listingId },
+        data: {
+          ...(shouldUpdatePrice ? { currentPrice: cleanPrice } : {}),
+          stockStatus: scraped.stockStatus,
+          lastCheckedAt: now,
+        },
+      });
+
+      if (shouldUpdatePrice) {
+        await tx.priceHistory.create({
+          data: {
+            productStoreId: listingId,
+            price: cleanPrice,
+          },
+        });
+      }
+
+      return { priceUpdated: shouldUpdatePrice, stockUpdated: shouldUpdateStock };
     });
 
-    await refreshProductAggregates(productId);
+    if (priceUpdated || stockUpdated) {
+      await refreshProductAggregates(productId);
+      await invalidateProductCaches(productId, productName);
+    }
 
-    // Invalidate caches so subsequent views are immediately fresh
-    const cleanQuery = productName.replace(/\(.*?\)/g, '').replace(/\b5g\b/gi, '').trim();
-    await livePriceCache.del(`serp_live::${cleanQuery.toLowerCase()}::`);
-    productDetailCache.delete(productId);
+    return { priceUpdated, stockUpdated };
   } catch (err: any) {
     console.warn(`[AsyncStockRefresh] Background sync notice for ${productName}:`, err?.message || err);
+    return { priceUpdated: false, stockUpdated: false };
   }
 }
 
@@ -876,11 +925,23 @@ export const redirectToStore = async (req: Request, res: Response): Promise<void
   const validation = validateCanonicalProductUrl(directUrl, storeName, product);
   const finalRedirectUrl = validation.isValid ? validation.canonicalUrl : validation.fallbackUrl;
 
-  // Asynchronously refresh real-time stock status without breaking or delaying outgoing navigation
-  setImmediate(() => {
-    refreshStockAndPriceAsync(product.id, listing?.id, finalRedirectUrl, storeName, product.name, product.bestPrice, targetSpecs)
-      .catch(() => {});
-  });
+  // Trigger background stock/price check (short bounded await on serverless so work can complete)
+  if (listing?.id && finalRedirectUrl) {
+    const refreshTask = refreshStockAndPriceAsync(
+      product.id,
+      listing.id,
+      finalRedirectUrl,
+      storeName,
+      product.name,
+      product.bestPrice,
+      targetSpecs,
+      product.category,
+    ).catch(() => {});
+
+    if (process.env.VERCEL) {
+      await Promise.race([refreshTask, new Promise((resolve) => setTimeout(resolve, 800))]);
+    }
+  }
 
   // If client wants JSON payload instead of direct 302 redirect
   if (req.query.format === 'json') {

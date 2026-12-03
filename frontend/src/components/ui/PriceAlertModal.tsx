@@ -72,13 +72,16 @@ export default function PriceAlertModal({
       const res = await api.setPriceAlert({
         productId: product.id,
         targetPrice,
-        email: notifyEmail,
         userName: notifyName || undefined,
         notifyStock,
       })
 
       onAlertActivated?.(product.id)
-      setNotifySuccessMsg(res.message || `Price alert activated for ${product.name}! Confirmation email sent to ${notifyEmail}.`)
+      if (res.emailSent === false) {
+        setNotifySuccessMsg(res.message || `Price alert saved for ${product.name}, but confirmation email could not be sent.`)
+      } else {
+        setNotifySuccessMsg(res.message || `Price alert activated for ${product.name}!`)
+      }
     } catch (err: any) {
       console.error("Failed to set price alert:", err)
       setNotifyErrorMsg(err?.response?.data?.message || err?.message || "Failed to set price alert. Please try again.")
@@ -98,14 +101,13 @@ export default function PriceAlertModal({
       setNotifyErrorMsg(null)
       setNotifySuccessMsg(null)
 
-      await api.testPriceAlert({
+      const res = await api.testPriceAlert({
         productId: product.id,
-        email: notifyEmail,
         userName: notifyName || undefined,
         notifyStock,
       })
 
-      setNotifySuccessMsg(`✓ Test notification sent to ${notifyEmail} for ${product.name}! Check your inbox or spam.`)
+      setNotifySuccessMsg(res.message || `✓ Test notification accepted for ${product.name}!`)
     } catch (err: any) {
       console.error("Test email failed:", err)
       setNotifyErrorMsg(err?.response?.data?.message || err?.message || "Failed to send test email.")

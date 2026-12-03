@@ -1,9 +1,11 @@
 import os
 import json
+import hmac
+import math
 from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Any, Optional, Union
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -23,9 +25,15 @@ EVAL_REPORT_PATH = os.path.join(ARTIFACTS_DIR, 'evaluation_report.json')
 forecast_cache: Dict[str, Any] = {}
 recommender: Optional[ContentBasedRecommender] = None
 assistant: Optional[ShoppingAssistantEngine] = None
+_app_initialized: bool = False
+_init_count: int = 0
 
-def init_app_state():
-    global forecast_cache, recommender, assistant
+def init_app_state(force: bool = False):
+    global forecast_cache, recommender, assistant, _app_initialized, _init_count
+    if _app_initialized and not force:
+        return
+    _app_initialized = True
+    _init_count += 1
 
     # 1. Load forecast cache if present
     if os.path.exists(FORECAST_CACHE_PATH):
@@ -52,9 +60,7 @@ def init_app_state():
         except Exception as e:
             print(f"[ML Service] Warning: Failed to load assistant engine: {e}")
 
-# Call init directly for tests or workers
-init_app_state()
-
+# Single-lifecycle initialization via FastAPI lifespan; also safe for TestClient
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_app_state()
@@ -67,13 +73,17 @@ app = FastAPI(
     lifespan=lifespan
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Restrict CORS strictly to explicitly configured trusted origins (service is primarily backend-to-backend)
+_raw_origins = os.getenv("ML_ALLOWED_ORIGINS", "")
+_allowed_origins = [o.strip() for o in _raw_origins.split(",") if o.strip() and o.strip() != "*"]
+if _allowed_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_allowed_origins,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Content-Type", "x-internal-key"],
+    )
 
 # ---------------- Pydantic Request & Response Models ----------------
 class PredictionRequest(BaseModel):
@@ -174,12 +184,56 @@ def predict_price(req: PredictionRequest):
     raw_list = req.historical_prices or []
     n = len(raw_list)
 
+    # Validate numeric inputs
+    if req.current_price is not None and (not math.isfinite(req.current_price) or req.current_price <= 0):
+        raise HTTPException(status_code=422, detail="current_price must be a positive finite number.")
+    if req.mrp is not None and (not math.isfinite(req.mrp) or req.mrp <= 0):
+        raise HTTPException(status_code=422, detail="mrp must be a positive finite number.")
+
     for idx, item in enumerate(raw_list):
         if isinstance(item, (int, float)):
+            if not math.isfinite(float(item)) or float(item) <= 0:
+                raise HTTPException(status_code=422, detail=f"historical_prices[{idx}] must be a positive finite number.")
             dt = base_date - timedelta(days=(n - 1 - idx))
             norm_points.append({"price": float(item), "date": dt.strftime('%Y-%m-%d')})
         elif isinstance(item, dict):
+            raw_p = item.get("price")
+            if raw_p is not None and (not isinstance(raw_p, (int, float)) or not math.isfinite(float(raw_p)) or float(raw_p) <= 0):
+                raise HTTPException(status_code=422, detail=f"historical_prices[{idx}].price must be a positive finite number.")
             norm_points.append(item)
+
+    prices = [float(p['price']) for p in norm_points if p.get('price') is not None]
+    if not prices and (req.current_price is None or req.current_price <= 0):
+        raise HTTPException(
+            status_code=422,
+            detail="Insufficient data: provide valid historical_prices or a positive current_price."
+        )
+
+    # Current-price-only input without historical series: return honest baseline rather than fabricated ML forecast
+    if not prices and req.current_price is not None:
+        curr_only = round(float(req.current_price), 2)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        return {
+            "product_id": req.product_id,
+            "status": "insufficient_history",
+            "model_version": MODEL_VERSION,
+            "forecast_timestamp": now_iso,
+            "observation_count": 0,
+            "unique_dates": 0,
+            "predicted_price": curr_only,
+            "predicted_7d": curr_only,
+            "predicted_14d": curr_only,
+            "predicted_30d": curr_only,
+            "trend": "STABLE",
+            "recommendation": "MONITOR",
+            "confidence": "LOW",
+            "potential_saving": 0.0,
+            "explanation": "Insufficient historical price data for ML forecasting; displaying current price baseline only.",
+            "points": [
+                {"date": "Current", "price": curr_only, "predicted": curr_only, "upper": curr_only, "lower": curr_only}
+            ],
+            "source": "baseline-insufficient-history",
+        }
 
     # For dynamic real-time inference, use fast XGBoost (or linear regression if small series)
     # This responds in ~20ms instead of 10s Prophet blocking. Prophet is used for offline batch caching.
@@ -192,8 +246,7 @@ def predict_price(req: PredictionRequest):
         model_choice=model_choice
     )
 
-    prices = [p['price'] for p in norm_points if p.get('price')]
-    curr = req.current_price or (prices[-1] if prices else 10000.0)
+    curr = float(req.current_price) if req.current_price is not None else prices[-1]
     stats = {
         "lowestEver": min(prices) if prices else curr,
         "lowest90": min(prices[-90:]) if len(prices) >= 90 else (min(prices) if prices else curr),
@@ -227,7 +280,16 @@ def predict_price(req: PredictionRequest):
     }
 
 @app.post("/forecast/invalidate")
-def invalidate_cache(req: InvalidateCacheRequest):
+def invalidate_cache(
+    req: InvalidateCacheRequest,
+    x_internal_key: Optional[str] = Header(default=None, alias="x-internal-key"),
+):
+    expected_key = (os.getenv("ML_INTERNAL_API_KEY") or "").strip()
+    if not expected_key:
+        raise HTTPException(status_code=503, detail="Internal cache invalidation key is not configured.")
+    if not x_internal_key or not hmac.compare_digest(x_internal_key.strip(), expected_key):
+        raise HTTPException(status_code=401, detail="Unauthorized: invalid internal service credential.")
+
     count = 0
     if req.clear_all:
         count = len(forecast_cache.get("by_product", {})) + len(forecast_cache.get("by_product_store", {}))

@@ -1,24 +1,22 @@
-import os
-import requests
-from bs4 import BeautifulSoup
-from dotenv import load_dotenv
+"""
+DEPRECATED: Standalone Data Pipeline Placeholder (BUG-020).
 
-load_dotenv()
+This file previously contained stub scraper functions returning empty lists.
+Real retail scraping and catalog ingestion live in the Node.js backend:
+  - backend/src/services/stores/
+  - backend/src/services/retailerScraperService.ts
+  - backend/src/services/priceSync.ts
+  - backend/scripts/ingestMobiles.ts
 
-def scrape_croma_search(query: str):
-    # Dummy implementation representing compliant scraping
-    print(f"Scraping Croma for {query}...")
-    return []
+Do not run this script for production data ingestion.
+"""
 
-def get_amazon_prices(gtin: str):
-    # Dummy implementation for PA-API
-    print(f"Fetching Amazon prices for GTIN {gtin}...")
-    return []
-
-def get_flipkart_prices(fsn: str):
-    # Dummy implementation for Flipkart API
-    print(f"Fetching Flipkart prices for FSN {fsn}...")
-    return []
+import sys
 
 if __name__ == "__main__":
-    print("PriceWise Data Pipeline initialized.")
+    print(
+        "[DEPRECATED] data-pipeline/main.py is obsolete. "
+        "Use backend/scripts/ingestMobiles.ts or backend/src/services/priceSync.ts instead.",
+        file=sys.stderr,
+    )
+    sys.exit(1)

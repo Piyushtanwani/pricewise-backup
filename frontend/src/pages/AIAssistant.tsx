@@ -268,17 +268,17 @@ export default function AIAssistant() {
   }
 
   return (
-    <div className="min-h-screen bg-[#f4f6fb] pt-14">
-      <div className="max-w-[1020px] mx-auto px-4 sm:px-6 py-6 flex flex-col h-[calc(100vh-56px)]">
+    <div className="bg-[#f4f6fb] pt-14">
+      <div className="max-w-[1020px] mx-auto px-3 sm:px-6 py-3 sm:py-6 flex flex-col h-[calc(100dvh-112px)] lg:h-[calc(100dvh-56px)]">
         {/* Header */}
-        <div className="flex items-center justify-between pb-4 border-b border-slate-200 shrink-0">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-gradient-to-tr from-indigo-600 to-violet-600 flex items-center justify-center text-white shadow-sm">
-              <Sparkles size={20} />
+        <div className="flex flex-wrap items-center justify-between gap-2 pb-3 sm:pb-4 border-b border-slate-200 shrink-0">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+            <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-gradient-to-tr from-indigo-600 to-violet-600 flex items-center justify-center text-white shadow-sm shrink-0">
+              <Sparkles size={18} />
             </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h1 className="text-xl font-bold text-slate-900">PriceWise AI Agent</h1>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                <h1 className="text-base sm:text-xl font-bold text-slate-900 truncate">PriceWise AI Agent</h1>
                 <Badge variant="primary">AI</Badge>
                 {user && (
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200">
@@ -316,7 +316,7 @@ export default function AIAssistant() {
                 </div>
               )}
 
-              <div className={`max-w-3xl rounded-2xl p-4 sm:p-5 shadow-xs ${msg.role === "user"
+              <div className={`max-w-[88%] sm:max-w-3xl rounded-2xl p-3.5 sm:p-5 shadow-xs overflow-x-auto ${msg.role === "user"
                 ? "bg-indigo-600 text-white"
                 : msg.isError
                   ? "bg-rose-50 border border-rose-200 text-rose-900"
@@ -490,9 +490,9 @@ export default function AIAssistant() {
           <button
             type="submit"
             disabled={loading || !input.trim()}
-            className="bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-5 py-3 rounded-xl font-medium text-sm transition-colors flex items-center gap-1.5 cursor-pointer shadow-sm shadow-indigo-600/20 shrink-0"
+            className="bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white px-3.5 sm:px-5 py-3 rounded-xl font-medium text-sm transition-colors flex items-center gap-1.5 cursor-pointer shadow-sm shadow-indigo-600/20 shrink-0"
           >
-            <Send size={15} /> Send
+            <Send size={15} /> <span className="hidden sm:inline">Send</span>
           </button>
         </form>
       </div>

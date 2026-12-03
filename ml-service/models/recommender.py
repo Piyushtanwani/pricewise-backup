@@ -115,7 +115,7 @@ class ContentBasedRecommender:
         # Scale numerical features
         num_cols = ['ram', 'storage', 'battery', 'screen', 'is_5g']
         self.scaler = MinMaxScaler()
-        scaled_num = self.scaler.fit_transform(df[num_cols])
+        scaled_num = self.scaler.fit_transform(df[num_cols].to_numpy())
 
         # Normalize log-price so high and low price items are compared on proportional value
         log_price = np.log1p(df[['price']].values)

@@ -5,7 +5,6 @@ import {
   Star,
   X,
   GitCompare,
-  Loader2,
   Search as SearchIcon,
   ArrowRight,
   RotateCcw,
@@ -13,7 +12,7 @@ import {
   ChevronRight,
 } from "lucide-react"
 import ProductCard from "../components/ui/ProductCard"
-import { getCompareState, notifyCompareChange, COMPARE_CLEARED_KEY, COMPARE_STORAGE_KEY } from "../hooks/useCompareAction"
+import { notifyCompareChange, COMPARE_CLEARED_KEY, COMPARE_STORAGE_KEY } from "../hooks/useCompareAction"
 import { api } from "../services/api"
 import type { Product, CatalogMeta } from "../types/product"
 
@@ -461,7 +460,7 @@ export default function Search() {
 
   return (
     <div className="min-h-screen bg-[#f4f6fb] pt-14">
-      <div className="max-w-[1440px] mx-auto px-6 py-6">
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-4 sm:py-6">
         {/* Top Search Bar */}
         <div className="bg-white rounded-2xl border border-slate-200 p-4 mb-6 shadow-sm">
           <form onSubmit={handleSearchSubmit} className="flex gap-2">

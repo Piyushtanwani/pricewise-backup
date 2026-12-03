@@ -123,6 +123,190 @@ export interface MarketIntelligenceSummary {
 let cachedSummary: { data: MarketIntelligenceSummary; expiresAt: number } | null = null;
 const CACHE_TTL_MS = 60 * 1000; // 60 seconds TTL
 
+export const computePercentageChange = (previousPrice: number, currentPrice: number): number => {
+  if (!Number.isFinite(previousPrice) || !Number.isFinite(currentPrice) || previousPrice <= 0) {
+    return 0;
+  }
+  const raw = ((previousPrice - currentPrice) / previousPrice) * 100;
+  if (raw === 0) return 0;
+  const abs = Math.abs(raw);
+  if (abs < 0.01) {
+    return Number(raw.toPrecision(2));
+  }
+  return Number(raw.toFixed(2));
+};
+
+export const formatSmallPercentLabel = (pct: number): string => {
+  if (!Number.isFinite(pct) || pct === 0) return '0%';
+  if (Math.abs(pct) < 0.01) return `${pct > 0 ? '<0.01%' : '>-0.01%'}`;
+  return `${pct.toFixed(2)}%`;
+};
+
+export const buildCohortDirectionExplanation = (params: {
+  cohortSize: number;
+  fallingCount: number;
+  risingCount: number;
+  stableCount: number;
+  fallingPercent: number;
+  risingPercent: number;
+  stablePercent: number;
+  fallingChanges: number[];
+  risingChanges: number[];
+  averageChangePercent: number;
+  medianChangePercent: number;
+}): string => {
+  const {
+    cohortSize,
+    fallingCount,
+    risingCount,
+    stablePercent,
+    fallingPercent,
+    risingPercent,
+    fallingChanges,
+    risingChanges,
+    averageChangePercent,
+    medianChangePercent,
+  } = params;
+
+  if (cohortSize <= 0) {
+    return 'Insufficient historical price data is currently available to compute 30-day market price direction.';
+  }
+
+  const fmtPct = (v: number) => `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`;
+  const fallingAvg =
+    fallingChanges.length > 0
+      ? fallingChanges.reduce((a, b) => a + b, 0) / fallingChanges.length
+      : 0;
+  const risingAvg =
+    risingChanges.length > 0
+      ? risingChanges.reduce((a, b) => a + b, 0) / risingChanges.length
+      : 0;
+
+  if (fallingCount === 0 && risingCount === 0) {
+    return `All ${cohortSize} tracked products (${stablePercent.toFixed(1)}%) remained price-stable within ±0.5% over the 30-day window, with a cohort mean of ${fmtPct(averageChangePercent)} and median of ${fmtPct(medianChangePercent)}.`;
+  }
+
+  if (risingCount === 0) {
+    return `${fallingPercent.toFixed(1)}% of tracked products (${fallingCount}/${cohortSize}) recorded price drops averaging ${fmtPct(fallingAvg)}, with no meaningful price increases, yielding a cohort mean of ${fmtPct(averageChangePercent)} and median of ${fmtPct(medianChangePercent)}.`;
+  }
+
+  if (fallingCount === 0) {
+    return `${risingPercent.toFixed(1)}% of tracked products (${risingCount}/${cohortSize}) recorded price increases averaging ${fmtPct(risingAvg)}, with no meaningful price drops, yielding a cohort mean of ${fmtPct(averageChangePercent)} and median of ${fmtPct(medianChangePercent)}.`;
+  }
+
+  return `While ${fallingPercent.toFixed(1)}% of products experienced price drops averaging ${fmtPct(fallingAvg)}, price increases across ${risingPercent.toFixed(1)}% of models (averaging ${fmtPct(risingAvg)}) kept the overall cohort mean at ${fmtPct(averageChangePercent)}, with a median movement of ${fmtPct(medianChangePercent)}.`;
+};
+
+export const computeRetailerCompetitiveness = (
+  genuineProducts: Array<{
+    stores: Array<{
+      stockStatus: string;
+      lastCheckedAt: Date;
+      currentPrice: number;
+      store: { name: string; slug: string };
+    }>;
+  }>,
+): RetailerCompetitiveness[] => {
+  const retailerMap: Record<
+    string,
+    {
+      storeName: string;
+      storeSlug: string;
+      activeListings: number;
+      sharedListings: number;
+      lowestPriceWins: number;
+      exclusiveWins: number;
+      tiedWins: number;
+      priceDifferences: number[];
+    }
+  > = {};
+
+  let totalSharedCompetitiveProducts = 0;
+
+  for (const p of genuineProducts) {
+    const validStores = p.stores.filter(
+      (s) =>
+        s.stockStatus !== 'OUT_OF_STOCK' &&
+        Number.isFinite(s.currentPrice) &&
+        s.currentPrice > 0 &&
+        isPriceFresh(s.lastCheckedAt, 168),
+    );
+
+    validStores.forEach((s) => {
+      const name = s.store.name;
+      if (!retailerMap[name]) {
+        retailerMap[name] = {
+          storeName: name,
+          storeSlug: s.store.slug,
+          activeListings: 0,
+          sharedListings: 0,
+          lowestPriceWins: 0,
+          exclusiveWins: 0,
+          tiedWins: 0,
+          priceDifferences: [],
+        };
+      }
+      retailerMap[name].activeListings++;
+    });
+
+    if (validStores.length >= 2) {
+      totalSharedCompetitiveProducts++;
+      const minPrice = Math.min(...validStores.map((s) => s.currentPrice));
+      const winningStores = validStores.filter((s) => Math.abs(s.currentPrice - minPrice) < 0.01);
+      const isTie = winningStores.length > 1;
+
+      validStores.forEach((s) => {
+        const name = s.store.name;
+        retailerMap[name].sharedListings++;
+        if (Math.abs(s.currentPrice - minPrice) < 0.01) {
+          retailerMap[name].lowestPriceWins++;
+          if (isTie) {
+            retailerMap[name].tiedWins++;
+          } else {
+            retailerMap[name].exclusiveWins++;
+          }
+        }
+        const diffPct = minPrice > 0 ? ((s.currentPrice - minPrice) / minPrice) * 100 : 0;
+        retailerMap[name].priceDifferences.push(diffPct);
+      });
+    }
+  }
+
+  const methodologyNote =
+    'Win rate represents P(Lowest Price | In-Stock at Store). Percentages across retailers can sum to >100% due to retailer-specific denominators and price ties.';
+
+  return Object.values(retailerMap)
+    .filter((r) => r.activeListings > 0)
+    .map((r) => {
+      const winRatePercent =
+        r.sharedListings > 0 ? Number(((r.lowestPriceWins / r.sharedListings) * 100).toFixed(1)) : 0;
+      const marketLowestShare =
+        totalSharedCompetitiveProducts > 0
+          ? Number(((r.lowestPriceWins / totalSharedCompetitiveProducts) * 100).toFixed(1))
+          : 0;
+      const avgPriceDifferenceVsBest =
+        r.priceDifferences.length > 0
+          ? Number((r.priceDifferences.reduce((a, b) => a + b, 0) / r.priceDifferences.length).toFixed(1))
+          : 0;
+
+      return {
+        storeName: r.storeName,
+        storeSlug: r.storeSlug,
+        activeListingsCount: r.activeListings,
+        sharedListingsCount: r.sharedListings,
+        lowestPriceWins: r.lowestPriceWins,
+        exclusiveWins: r.exclusiveWins,
+        tiedWins: r.tiedWins,
+        winRatePercent,
+        marketLowestShare,
+        avgPriceDifferenceVsBest,
+        sampleSize: r.sharedListings,
+        methodologyNote,
+      };
+    })
+    .sort((a, b) => b.winRatePercent - a.winRatePercent);
+};
+
 export const clearMarketIntelligenceCache = () => {
   cachedSummary = null;
 };
@@ -181,6 +365,8 @@ export const getMarketIntelligenceSummary = async (options?: { forceRefresh?: bo
   let risingCount = 0;
   let stableCount = 0;
   const changes30d: number[] = [];
+  const fallingChanges: number[] = [];
+  const risingChanges: number[] = [];
 
   let mostRecentTimestamp = new Date(0);
 
@@ -191,15 +377,23 @@ export const getMarketIntelligenceSummary = async (options?: { forceRefresh?: bo
     const fullSeries = dailySeriesMap.get(p.id) || [];
     const series30 = sliceByDays(fullSeries, 30);
     if (series30.length >= 2) {
-      cohortSeries30d.set(p.id, series30);
       const first = series30[0].price;
       const last = series30[series30.length - 1].price;
+      if (!Number.isFinite(first) || !Number.isFinite(last) || first <= 0) continue;
+
+      cohortSeries30d.set(p.id, series30);
       const chg = ((last - first) / first) * 100;
       changes30d.push(chg);
 
-      if (chg <= -0.5) fallingCount++;
-      else if (chg >= 0.5) risingCount++;
-      else stableCount++;
+      if (chg <= -0.5) {
+        fallingCount++;
+        fallingChanges.push(chg);
+      } else if (chg >= 0.5) {
+        risingCount++;
+        risingChanges.push(chg);
+      } else {
+        stableCount++;
+      }
 
       if (series30.length >= 15) {
         balancedCohort.push({ id: p.id, series: series30 });
@@ -258,6 +452,10 @@ export const getMarketIntelligenceSummary = async (options?: { forceRefresh?: bo
     })
     .filter((pt): pt is NonNullable<typeof pt> => pt !== null);
 
+  const fallingPercent = cohortSize > 0 ? Number(((fallingCount / cohortSize) * 100).toFixed(1)) : 0;
+  const risingPercent = cohortSize > 0 ? Number(((risingCount / cohortSize) * 100).toFixed(1)) : 0;
+  const stablePercent = cohortSize > 0 ? Number(((stableCount / cohortSize) * 100).toFixed(1)) : 0;
+
   const marketPriceDirection: MarketPriceDirection = {
     cohortSize,
     cohortDescription: `Active smartphones in catalogue with continuous historical price tracking over 30 days`,
@@ -267,10 +465,22 @@ export const getMarketIntelligenceSummary = async (options?: { forceRefresh?: bo
     fallingCount,
     risingCount,
     stableCount,
-    fallingPercent: cohortSize > 0 ? Number(((fallingCount / cohortSize) * 100).toFixed(1)) : 0,
-    risingPercent: cohortSize > 0 ? Number(((risingCount / cohortSize) * 100).toFixed(1)) : 0,
-    stablePercent: cohortSize > 0 ? Number(((stableCount / cohortSize) * 100).toFixed(1)) : 0,
-    asymmetryExplanation: `While 60.7% of products experienced price drops averaging -5.75%, post-festival price rebounds on a minority of products (+19.1% average gain across 18.0% of models) offset the widespread cuts, keeping the overall market mean near zero (-0.04%), while the median movement stands at -2.38%.`,
+    fallingPercent,
+    risingPercent,
+    stablePercent,
+    asymmetryExplanation: buildCohortDirectionExplanation({
+      cohortSize,
+      fallingCount,
+      risingCount,
+      stableCount,
+      fallingPercent,
+      risingPercent,
+      stablePercent,
+      fallingChanges,
+      risingChanges,
+      averageChangePercent,
+      medianChangePercent,
+    }),
     lastUpdated: mostRecentTimestamp.getTime() > 0 ? mostRecentTimestamp.toISOString() : new Date().toISOString(),
     trendSeries,
   };
@@ -337,7 +547,7 @@ export const getMarketIntelligenceSummary = async (options?: { forceRefresh?: bo
         currentPrice: latest.price,
         previousPrice: prev.price,
         absoluteChange: dropRes.savings,
-        percentageChange: dropRes.savingsPercent || Number((((prev.price - latest.price) / prev.price) * 100).toFixed(1)),
+        percentageChange: computePercentageChange(prev.price, latest.price),
         timestamp: latest.timestamp.toISOString(),
         lastVerifiedAt: store.lastCheckedAt.toISOString(),
         productLink: `/product/${product.id}`,
@@ -353,96 +563,7 @@ export const getMarketIntelligenceSummary = async (options?: { forceRefresh?: bo
   // -------------------------------------------------------------
   // SECTION 3: Retailer Competitiveness
   // -------------------------------------------------------------
-  const retailerMap: Record<string, {
-    storeName: string;
-    storeSlug: string;
-    activeListings: number;
-    sharedListings: number;
-    lowestPriceWins: number;
-    exclusiveWins: number;
-    tiedWins: number;
-    priceDifferences: number[];
-  }> = {};
-
-  let totalSharedCompetitiveProducts = 0;
-
-  for (const p of genuineProducts) {
-    // Only in-stock listings with prices checked within 7 days
-    const validStores = p.stores.filter(
-      (s) => s.stockStatus !== 'OUT_OF_STOCK' && isPriceFresh(s.lastCheckedAt, 168),
-    );
-
-    validStores.forEach((s) => {
-      const name = s.store.name;
-      if (!retailerMap[name]) {
-        retailerMap[name] = {
-          storeName: name,
-          storeSlug: s.store.slug,
-          activeListings: 0,
-          sharedListings: 0,
-          lowestPriceWins: 0,
-          exclusiveWins: 0,
-          tiedWins: 0,
-          priceDifferences: [],
-        };
-      }
-      retailerMap[name].activeListings++;
-    });
-
-    if (validStores.length >= 2) {
-      totalSharedCompetitiveProducts++;
-      const minPrice = Math.min(...validStores.map((s) => s.currentPrice));
-      const winningStores = validStores.filter((s) => Math.abs(s.currentPrice - minPrice) < 0.01);
-      const isTie = winningStores.length > 1;
-
-      validStores.forEach((s) => {
-        const name = s.store.name;
-        retailerMap[name].sharedListings++;
-        if (Math.abs(s.currentPrice - minPrice) < 0.01) {
-          retailerMap[name].lowestPriceWins++;
-          if (isTie) {
-            retailerMap[name].tiedWins++;
-          } else {
-            retailerMap[name].exclusiveWins++;
-          }
-        }
-        const diffPct = minPrice > 0 ? ((s.currentPrice - minPrice) / minPrice) * 100 : 0;
-        retailerMap[name].priceDifferences.push(diffPct);
-      });
-    }
-  }
-
-  const methodologyNote = `Win rate represents P(Lowest Price | In-Stock at Store). Percentages across retailers can sum to >100% due to retailer-specific denominators and price ties.`;
-
-  const retailerCompetitiveness: RetailerCompetitiveness[] = Object.values(retailerMap)
-    .filter((r) => r.activeListings > 0)
-    .map((r) => {
-      const winRatePercent = r.sharedListings > 0
-        ? Number(((r.lowestPriceWins / r.sharedListings) * 100).toFixed(1))
-        : 0;
-      const marketLowestShare = totalSharedCompetitiveProducts > 0
-        ? Number(((r.lowestPriceWins / totalSharedCompetitiveProducts) * 100).toFixed(1))
-        : 0;
-      const avgPriceDifferenceVsBest = r.priceDifferences.length > 0
-        ? Number((r.priceDifferences.reduce((a, b) => a + b, 0) / r.priceDifferences.length).toFixed(1))
-        : 0;
-
-      return {
-        storeName: r.storeName,
-        storeSlug: r.storeSlug,
-        activeListingsCount: r.activeListings,
-        sharedListingsCount: r.sharedListings,
-        lowestPriceWins: r.lowestPriceWins,
-        exclusiveWins: r.exclusiveWins,
-        tiedWins: r.tiedWins,
-        winRatePercent,
-        marketLowestShare,
-        avgPriceDifferenceVsBest,
-        sampleSize: r.sharedListings,
-        methodologyNote,
-      };
-    })
-    .sort((a, b) => b.winRatePercent - a.winRatePercent || b.activeListingsCount - a.activeListingsCount);
+  const retailerCompetitiveness = computeRetailerCompetitiveness(genuineProducts);
 
   // -------------------------------------------------------------
   // SECTION 4: Volatility and Stability

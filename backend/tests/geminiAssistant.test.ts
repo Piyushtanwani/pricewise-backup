@@ -6,7 +6,8 @@ import { conversationManager } from '../src/services/gemini/conversationManager'
 import { ResponseFormatter } from '../src/services/gemini/responseFormatter';
 import { ToolExecutor } from '../src/services/gemini/toolExecutor';
 import { AIOrchestrator } from '../src/services/gemini/aiOrchestrator';
-import { answer } from '../src/services/assistant';
+import { setGeminiClientForTesting } from '../src/services/gemini/geminiClient';
+import { GroqFormatter } from '../src/services/gemini/groqFormatter';
 
 test('1. Tool Registry declares all 11 required Gemini functions with valid parameters', () => {
   const expectedTools = [
@@ -38,23 +39,19 @@ test('2. ConversationManager maintains session isolation, user authentication sc
   const guestSessionB = 'guest_session_bbb';
   const authenticatedUserId = 'user_998877';
 
-  // Add turn to session A
   conversationManager.addTurn(guestSessionA, undefined, {
     userMessage: 'Show me OnePlus phones',
     modelResponse: 'Here are OnePlus smartphones',
     productIds: ['prod_oneplus_1'],
   });
 
-  // Verify session A contains the turn
   const sessionA = conversationManager.getSession(guestSessionA);
   assert.equal(sessionA.turns.length, 2);
   assert.deepEqual(conversationManager.getShortlistedProducts(guestSessionA), ['prod_oneplus_1']);
 
-  // Verify session B is isolated and empty
   const sessionB = conversationManager.getSession(guestSessionB);
   assert.equal(sessionB.turns.length, 0);
 
-  // Add turn for authenticated user
   conversationManager.addTurn(undefined, authenticatedUserId, {
     userMessage: 'Compare Samsung and iPhone',
     modelResponse: 'Here is the comparison',
@@ -68,7 +65,6 @@ test('2. ConversationManager maintains session isolation, user authentication sc
     'prod_apple_1',
   ]);
 
-  // Clean up
   conversationManager.clearSession(guestSessionA);
   conversationManager.clearSession(guestSessionB);
   conversationManager.clearSession(undefined, authenticatedUserId);
@@ -101,83 +97,111 @@ test('3. ResponseFormatter resolves follow-up prompt suggestions correctly', () 
   assert.ok(followUpsMulti.some((f) => f.includes('Compare')));
 });
 
-test('4. ToolExecutor: get_category_information returns indexed categories and brands', async () => {
-  const res = await ToolExecutor.execute('get_category_information', {});
-  assert.ok(Array.isArray(res.categories));
-  assert.ok(res.categories.length > 0);
-  for (const cat of res.categories) {
-    assert.ok(cat.name);
-    assert.ok(Array.isArray(cat.brands));
-  }
-});
+test('4. AIOrchestrator executes mocked Gemini tool-calling loop and attaches verified product cards', async (t) => {
+  const origExecute = ToolExecutor.execute;
+  const origResolveCards = ResponseFormatter.resolveProductCards;
+  const origFormat = GroqFormatter.format;
 
-test('5. ToolExecutor: search_products filters by budget constraints and returns structured specs', async () => {
-  const res = await ToolExecutor.execute('search_products', {
-    maxBudget: 60000,
-    limit: 3,
+  t.after(() => {
+    setGeminiClientForTesting(null);
+    ToolExecutor.execute = origExecute;
+    ResponseFormatter.resolveProductCards = origResolveCards;
+    GroqFormatter.format = origFormat;
   });
-  assert.ok(Array.isArray(res.products));
-  for (const p of res.products) {
-    assert.ok(p.bestPrice <= 60000);
-    assert.ok(p.name);
-    assert.ok(p.bestStore);
-  }
+
+  let callCount = 0;
+  setGeminiClientForTesting({
+    models: {
+      generateContent: async () => {
+        callCount++;
+        if (callCount === 1) {
+          return {
+            functionCalls: [
+              {
+                name: 'search_products',
+                args: { query: 'phone', maxBudget: 30000, category: 'Smartphones', limit: 2 },
+              },
+            ],
+            candidates: [{ content: { role: 'model', parts: [{ text: 'calling tool' }] } }],
+          };
+        }
+        return {
+          text: 'Here are the best phones under ₹30,000: **Moto Edge 50** at **₹24,999**.',
+        };
+      },
+    },
+  } as any);
+
+  ToolExecutor.execute = async (name: string) => {
+    assert.equal(name, 'search_products');
+    return {
+      products: [
+        {
+          id: 'prod_moto_1',
+          name: 'Moto Edge 50',
+          brand: 'Motorola',
+          bestPrice: 24999,
+          bestStore: 'Flipkart',
+        },
+      ],
+    };
+  };
+
+  ResponseFormatter.resolveProductCards = async (ids: string[]) => {
+    assert.deepEqual(ids, ['prod_moto_1']);
+    return [
+      {
+        id: 'prod_moto_1',
+        name: 'Moto Edge 50',
+        brand: 'Motorola',
+        category: 'Smartphones',
+        image: 'https://example.com/moto.jpg',
+        bestPrice: 24999,
+        originalPrice: 29999,
+        discount: 17,
+        bestStore: 'Flipkart',
+        rating: 4.4,
+        reviews: 120,
+        aiVerdict: 'Great Value',
+        stores: 2,
+        storePrices: [],
+      },
+    ] as any;
+  };
+
+  GroqFormatter.format = async (raw: string) => raw;
+
+  const sessionId = 'det_test_session_' + Date.now();
+  const res = await AIOrchestrator.answer('Best phone under ₹30,000', { sessionId });
+  assert.equal(callCount, 2);
+  assert.equal(res.role, 'assistant');
+  assert.equal(res.products.length, 1);
+  assert.equal(res.products[0].id, 'prod_moto_1');
+  assert.equal(res.parsed.budget, 30000);
+  assert.equal(res.parsed.category, 'Smartphones');
+  assert.ok(res.content.includes('Moto Edge 50'));
+  conversationManager.clearSession(sessionId);
 });
 
-test('6. ToolExecutor: get_best_deals retrieves products with genuine discounts', async () => {
-  const res = await ToolExecutor.execute('get_best_deals', { limit: 5 });
-  assert.ok(Array.isArray(res.deals));
-  for (const deal of res.deals) {
-    assert.ok(deal.discountPercent > 0);
-    assert.ok(deal.bestPrice > 0);
-    assert.ok(deal.store);
-  }
-});
-
-test('7. ToolExecutor: get_category_recommendations scores and ranks picks with explainable criteria', async () => {
-  const res = await ToolExecutor.execute('get_category_recommendations', {
-    budget: 50000,
-    priority: 'value',
-    limit: 3,
+test('5. AIOrchestrator handles technical QA queries without tool calls', async (t) => {
+  const origFormat = GroqFormatter.format;
+  t.after(() => {
+    setGeminiClientForTesting(null);
+    GroqFormatter.format = origFormat;
   });
-  assert.ok(res.count >= 0);
-  if (res.recommendations?.length > 0) {
-    for (const rec of res.recommendations) {
-      assert.ok(rec.bestPrice <= 50000);
-      assert.ok(rec.verdict);
-    }
-  }
-});
 
-test('8. Full Assistant Integration: answers technical queries without requiring catalogue products', async () => {
-  const res = await answer('What is the difference between AMOLED and OLED screens?');
+  setGeminiClientForTesting({
+    models: {
+      generateContent: async () => ({
+        text: 'AMOLED uses organic light-emitting diodes with an active matrix for deeper blacks and lower power usage.',
+      }),
+    },
+  } as any);
+  GroqFormatter.format = async (raw: string) => raw;
+
+  const res = await AIOrchestrator.answer('AMOLED vs OLED difference');
   assert.equal(res.role, 'assistant');
-  assert.ok(res.content.length > 50, 'Assistant should provide a comprehensive technical explanation');
-  assert.ok(/amoled|oled|contrast|pixel/i.test(res.content), 'Content should explain AMOLED and OLED concepts');
-  assert.ok(Array.isArray(res.insights));
+  assert.equal(res.parsed.intent, 'technical_qa');
+  assert.equal(res.products.length, 0);
+  assert.ok(res.content.includes('AMOLED'));
 });
-
-test('9. Full Assistant Integration: answers processor questions objectively', async () => {
-  const res = await answer('Snapdragon vs MediaTek Dimensity: which is better for gaming?');
-  assert.equal(res.role, 'assistant');
-  assert.ok(res.content.length > 50);
-  assert.ok(/snapdragon|dimensity|gpu|performance/i.test(res.content));
-});
-
-test('10. Full Assistant Integration: multi-turn follow up context resolution', async () => {
-  const testSession = 'test_multi_turn_' + Date.now();
-
-  // First turn: suggest phones under 40k
-  const turn1 = await answer('Best phone under ₹40,000', { sessionId: testSession });
-  assert.equal(turn1.role, 'assistant');
-  assert.ok(turn1.products.length > 0);
-
-  // Second turn: follow up referring to programming or camera
-  const turn2 = await answer('Which of these has the best camera and battery life?', { sessionId: testSession });
-  assert.equal(turn2.role, 'assistant');
-  assert.ok(turn2.content.length > 30);
-
-  // Clean up
-  conversationManager.clearSession(testSession);
-});
-

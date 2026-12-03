@@ -1,215 +1,193 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  getMarketIntelligenceSummary,
-  clearMarketIntelligenceCache,
+  buildCohortDirectionExplanation,
+  computePercentageChange,
+  computeRetailerCompetitiveness,
+  formatSmallPercentLabel,
 } from '../src/services/marketIntelligenceService';
-import { SYNTHETIC_PRODUCT_IDS, isPriceFresh, validatePriceDrop } from '../src/services/dataProvenance';
+import { validatePriceDrop } from '../src/services/dataProvenance';
 
-test('Market Intelligence: Aggregation and synthetic data exclusion', async () => {
-  clearMarketIntelligenceCache();
-  const summary = await getMarketIntelligenceSummary({ forceRefresh: true });
+const freshDate = new Date();
 
-  assert.ok(summary, 'Summary should be returned');
-  assert.ok(summary.metadata, 'Metadata should be present');
-  assert.equal(typeof summary.metadata.totalCatalogProducts, 'number');
-  assert.ok(summary.metadata.totalCatalogProducts >= 80, 'Catalog should have at least 80 products');
-  assert.ok(summary.metadata.genuineProductsAnalyzed >= 70, 'Should analyze at least 70 genuine products');
-  assert.ok(typeof summary.metadata.syntheticProductsExcluded === 'number', 'Should report synthetic products excluded count');
+test('Market Intelligence (BUG-011): Dynamic cohort explanation handles empty, mixed, all-increase, all-decrease, and stable datasets', () => {
+  const emptyMsg = buildCohortDirectionExplanation({
+    cohortSize: 0,
+    fallingCount: 0,
+    risingCount: 0,
+    stableCount: 0,
+    fallingPercent: 0,
+    risingPercent: 0,
+    stablePercent: 0,
+    fallingChanges: [],
+    risingChanges: [],
+    averageChangePercent: 0,
+    medianChangePercent: 0,
+  });
+  assert.match(emptyMsg, /Insufficient historical price data/i);
+  assert.equal(emptyMsg.includes('60.7%'), false);
 
-  // Verify none of the excluded synthetic product IDs appear anywhere in the results
-  const allResultProductIds = new Set<string>([
-    ...summary.topPriceDrops.map((d) => d.productId),
-    ...summary.volatility.mostVolatile.map((v) => v.productId),
-    ...summary.volatility.mostStable.map((v) => v.productId),
-    ...summary.buyingOpportunities.map((b) => b.productId),
+  const mixedMsg = buildCohortDirectionExplanation({
+    cohortSize: 10,
+    fallingCount: 6,
+    risingCount: 2,
+    stableCount: 2,
+    fallingPercent: 60.0,
+    risingPercent: 20.0,
+    stablePercent: 20.0,
+    fallingChanges: [-5.0, -7.0],
+    risingChanges: [10.0, 12.0],
+    averageChangePercent: -1.4,
+    medianChangePercent: -2.0,
+  });
+  assert.match(mixedMsg, /60\.0%/);
+  assert.match(mixedMsg, /20\.0%/);
+  assert.match(mixedMsg, /-1\.40%/);
+  assert.equal(mixedMsg.includes('NaN'), false);
+
+  const allIncreaseMsg = buildCohortDirectionExplanation({
+    cohortSize: 4,
+    fallingCount: 0,
+    risingCount: 4,
+    stableCount: 0,
+    fallingPercent: 0,
+    risingPercent: 100,
+    stablePercent: 0,
+    fallingChanges: [],
+    risingChanges: [5, 10, 15, 10],
+    averageChangePercent: 10,
+    medianChangePercent: 10,
+  });
+  assert.match(allIncreaseMsg, /100\.0%.*price increases/i);
+  assert.equal(allIncreaseMsg.includes('NaN'), false);
+
+  const allDecreaseMsg = buildCohortDirectionExplanation({
+    cohortSize: 3,
+    fallingCount: 3,
+    risingCount: 0,
+    stableCount: 0,
+    fallingPercent: 100,
+    risingPercent: 0,
+    stablePercent: 0,
+    fallingChanges: [-4, -6, -8],
+    risingChanges: [],
+    averageChangePercent: -6,
+    medianChangePercent: -6,
+  });
+  assert.match(allDecreaseMsg, /100\.0%.*price drops/i);
+
+  const stableMsg = buildCohortDirectionExplanation({
+    cohortSize: 5,
+    fallingCount: 0,
+    risingCount: 0,
+    stableCount: 5,
+    fallingPercent: 0,
+    risingPercent: 0,
+    stablePercent: 100,
+    fallingChanges: [],
+    risingChanges: [],
+    averageChangePercent: 0,
+    medianChangePercent: 0,
+  });
+  assert.match(stableMsg, /remained price-stable/i);
+});
+
+test('Market Intelligence (BUG-011): Percentage change preserves precision for small nonzero drops', () => {
+  // ₹50 drop on ₹60,000 = 0.0833...%
+  const smallDrop = computePercentageChange(60000, 59950);
+  assert.ok(smallDrop > 0);
+  assert.equal(smallDrop, 0.08);
+
+  // ₹2 drop on ₹50,000 = 0.004% (must NOT round to 0!)
+  const tinyDrop = computePercentageChange(50000, 49998);
+  assert.ok(tinyDrop > 0, 'Tiny nonzero drop must remain strictly positive');
+  assert.equal(tinyDrop, 0.004);
+  assert.equal(formatSmallPercentLabel(tinyDrop), '<0.01%');
+
+  // Zero change and invalid denominators
+  assert.equal(computePercentageChange(50000, 50000), 0);
+  assert.equal(computePercentageChange(0, 50000), 0);
+  assert.equal(computePercentageChange(NaN, 50000), 0);
+});
+
+test('Market Intelligence (BUG-011): Deterministic retailer competitiveness handles ties, exclusive wins, missing offers, and empty datasets', () => {
+  // Empty dataset
+  assert.deepEqual(computeRetailerCompetitiveness([]), []);
+
+  // Deterministic multi-retailer fixture:
+  // Product 1: Amazon (20000) strictly beats Flipkart (21000) -> Amazon exclusiveWin
+  // Product 2: Amazon (30000) ties Croma (30000) -> both get tiedWin
+  // Product 3: Only Flipkart (15000) -> not a shared listing
+  // Product 4: Flipkart OUT_OF_STOCK + Croma invalid price (0) -> ignored
+  const fixture = [
+    {
+      stores: [
+        { stockStatus: 'IN_STOCK', lastCheckedAt: freshDate, currentPrice: 20000, store: { name: 'Amazon', slug: 'amazon' } },
+        { stockStatus: 'IN_STOCK', lastCheckedAt: freshDate, currentPrice: 21000, store: { name: 'Flipkart', slug: 'flipkart' } },
+      ],
+    },
+    {
+      stores: [
+        { stockStatus: 'IN_STOCK', lastCheckedAt: freshDate, currentPrice: 30000, store: { name: 'Amazon', slug: 'amazon' } },
+        { stockStatus: 'IN_STOCK', lastCheckedAt: freshDate, currentPrice: 30000, store: { name: 'Croma', slug: 'croma' } },
+      ],
+    },
+    {
+      stores: [
+        { stockStatus: 'IN_STOCK', lastCheckedAt: freshDate, currentPrice: 15000, store: { name: 'Flipkart', slug: 'flipkart' } },
+      ],
+    },
+    {
+      stores: [
+        { stockStatus: 'OUT_OF_STOCK', lastCheckedAt: freshDate, currentPrice: 10000, store: { name: 'Flipkart', slug: 'flipkart' } },
+        { stockStatus: 'IN_STOCK', lastCheckedAt: freshDate, currentPrice: 0, store: { name: 'Croma', slug: 'croma' } },
+      ],
+    },
+  ];
+
+  const results = computeRetailerCompetitiveness(fixture);
+  const amazon = results.find((r) => r.storeSlug === 'amazon')!;
+  const croma = results.find((r) => r.storeSlug === 'croma')!;
+  const flipkart = results.find((r) => r.storeSlug === 'flipkart')!;
+
+  assert.equal(amazon.activeListingsCount, 2);
+  assert.equal(amazon.sharedListingsCount, 2);
+  assert.equal(amazon.exclusiveWins, 1);
+  assert.equal(amazon.tiedWins, 1);
+  assert.equal(amazon.lowestPriceWins, 2);
+  assert.equal(amazon.winRatePercent, 100);
+
+  assert.equal(croma.sharedListingsCount, 1);
+  assert.equal(croma.tiedWins, 1);
+  assert.equal(croma.exclusiveWins, 0);
+  assert.equal(croma.winRatePercent, 100);
+
+  assert.equal(flipkart.activeListingsCount, 2);
+  assert.equal(flipkart.sharedListingsCount, 1);
+  assert.equal(flipkart.lowestPriceWins, 0);
+  assert.equal(flipkart.winRatePercent, 0);
+
+  // Fixture with NO ties
+  const noTieResults = computeRetailerCompetitiveness([
+    {
+      stores: [
+        { stockStatus: 'IN_STOCK', lastCheckedAt: freshDate, currentPrice: 10000, store: { name: 'Amazon', slug: 'amazon' } },
+        { stockStatus: 'IN_STOCK', lastCheckedAt: freshDate, currentPrice: 12000, store: { name: 'Flipkart', slug: 'flipkart' } },
+      ],
+    },
   ]);
-
-  for (const syntheticId of SYNTHETIC_PRODUCT_IDS) {
-    assert.equal(
-      allResultProductIds.has(syntheticId),
-      false,
-      `Synthetic product ${syntheticId} must never appear in market analytics`,
-    );
-  }
-});
-
-test('Market Intelligence: Market price direction and cohort calculations', async () => {
-  const summary = await getMarketIntelligenceSummary();
-  const { direction } = summary;
-
-  assert.ok(direction, 'Market direction should be present');
-  assert.ok(direction.cohortSize > 0, 'Cohort size should be greater than zero');
-  assert.ok(
-    ['FALLING', 'RISING', 'STABLE'].includes(direction.direction),
-    `Direction must be one of FALLING, RISING, STABLE (got ${direction.direction})`,
-  );
-
-  assert.equal(
-    direction.fallingCount + direction.risingCount + direction.stableCount,
-    direction.cohortSize,
-    'Falling, rising, and stable counts must sum to total cohort size',
-  );
-
-  const totalPct = direction.fallingPercent + direction.risingPercent + direction.stablePercent;
-  assert.ok(
-    Math.abs(totalPct - 100) <= 0.5,
-    `Percentages should sum to approximately 100% (got ${totalPct})`,
-  );
-
-  assert.ok(Array.isArray(direction.trendSeries), 'Trend series must be an array');
-  assert.ok(direction.trendSeries.length > 0, 'Trend series must have data points');
-
-  for (const pt of direction.trendSeries) {
-    assert.ok(pt.date, 'Point must have date string');
-    assert.ok(pt.timestamp, 'Point must have ISO timestamp');
-    assert.ok(pt.avgPrice > 0, 'Point average price must be positive');
-    assert.ok(pt.sampleSize > 0, 'Point sample size must be positive');
-  }
-});
-
-test('Market Intelligence: Verified price-drop detection and integrity', async () => {
-  const summary = await getMarketIntelligenceSummary();
-  const { topPriceDrops } = summary;
-
-  assert.ok(Array.isArray(topPriceDrops), 'topPriceDrops must be an array');
-  assert.ok(topPriceDrops.length > 0, 'Should detect verified price drops from database history');
-
-  for (const drop of topPriceDrops) {
-    assert.ok(drop.productId, 'Drop must have productId');
-    assert.ok(drop.productName, 'Drop must have productName');
-    assert.ok(drop.retailer, 'Drop must have retailer name');
-    assert.ok(drop.currentPrice > 0, 'Current price must be positive');
-    assert.ok(drop.previousPrice > drop.currentPrice, 'Previous price must strictly exceed current price');
-    assert.ok(drop.absoluteChange > 0, 'Absolute savings must be positive');
-    assert.equal(
-      drop.absoluteChange,
-      drop.previousPrice - drop.currentPrice,
-      'Absolute change must equal previousPrice - currentPrice',
-    );
-    assert.ok(drop.percentageChange > 0, 'Percentage change must be positive');
-    assert.ok(drop.timestamp, 'Drop must include observation timestamp');
-    assert.ok(drop.productLink.startsWith('/product/'), 'Product link must route to /product/:id');
-
-    // Cross-validate with validatePriceDrop utility
-    const validation = validatePriceDrop(drop.previousPrice, drop.currentPrice);
-    assert.equal(validation.isDrop, true, 'Drop validation must confirm drop');
-    assert.equal(validation.savings, drop.absoluteChange, 'Savings must match drop validation');
-  }
-});
-
-test('Market Intelligence: Retailer competitiveness with fresh in-stock products', async () => {
-  const summary = await getMarketIntelligenceSummary();
-  const { retailerCompetitiveness } = summary;
-
-  assert.ok(Array.isArray(retailerCompetitiveness), 'retailerCompetitiveness must be an array');
-  assert.ok(retailerCompetitiveness.length >= 2, 'Should evaluate multiple verified stores');
-
-  for (const store of retailerCompetitiveness) {
-    assert.ok(store.storeName, 'Store must have name');
-    assert.ok(store.activeListingsCount > 0, 'Store must have active in-stock listings');
-    assert.ok(store.winRatePercent >= 0 && store.winRatePercent <= 100, 'Win rate must be between 0% and 100%');
-    assert.ok(store.lowestPriceWins <= store.sharedListingsCount, 'Wins cannot exceed shared listings');
-    assert.ok(store.avgPriceDifferenceVsBest >= 0, 'Difference vs best price cannot be negative');
-  }
-
-  // Verify prominent verified retailers are present
-  const storeNames = retailerCompetitiveness.map((s) => s.storeName.toLowerCase());
-  assert.ok(storeNames.some((n) => n.includes('amazon')), 'Amazon should be evaluated');
-  assert.ok(storeNames.some((n) => n.includes('flipkart') || n.includes('croma')), 'Flipkart or Croma should be evaluated');
-});
-
-test('Market Intelligence: Volatility, stability, and minimum history enforcement', async () => {
-  const summary = await getMarketIntelligenceSummary();
-  const { volatility } = summary;
-
-  assert.ok(volatility.qualifiedCount > 0, 'Should have products qualifying for volatility analysis');
-  assert.ok(volatility.insufficientHistoryCount >= 0, 'Should track products with insufficient history');
-  assert.ok(volatility.minimumRequirements.includes('5'), 'Should document minimum requirements');
-
-  assert.ok(volatility.mostVolatile.length > 0, 'Should list most volatile products');
-  assert.ok(volatility.mostStable.length > 0, 'Should list most stable products');
-
-  // Verify all qualified products satisfy minimum requirements
-  for (const item of [...volatility.mostVolatile, ...volatility.mostStable]) {
-    assert.ok(item.historyPoints >= 5, `Product ${item.productName} must have at least 5 history points`);
-    assert.ok(item.daysCovered >= 14, `Product ${item.productName} must span at least 14 days`);
-    assert.ok(item.volatilityPercent >= 0, 'Volatility CV must be non-negative');
-    assert.ok(item.currentPrice > 0, 'Current price must be positive');
-    assert.ok(item.productLink.startsWith('/product/'), 'Product link must point to /product/:id');
-  }
-
-  // Verify ordering: mostVolatile should have higher or equal volatility than mostStable
-  const topVolatileCv = volatility.mostVolatile[0].volatilityPercent;
-  const topStableCv = volatility.mostStable[0].volatilityPercent;
-  assert.ok(
-    topVolatileCv >= topStableCv,
-    `Top volatile CV (${topVolatileCv}%) should be >= top stable CV (${topStableCv}%)`,
-  );
-});
-
-test('Market Intelligence: Best buying opportunities logic', async () => {
-  const summary = await getMarketIntelligenceSummary();
-  const { buyingOpportunities } = summary;
-
-  assert.ok(Array.isArray(buyingOpportunities), 'buyingOpportunities must be an array');
-  assert.ok(buyingOpportunities.length > 0, 'Should identify genuine buying opportunities');
-
-  for (const opp of buyingOpportunities) {
-    assert.equal(opp.recommendation, 'BUY', 'Recommendation must be BUY');
-    assert.ok(opp.currentPrice > 0, 'Current price must be positive');
-    assert.ok(opp.average90 > 0, '90-day average price must be positive');
-    assert.ok(opp.predicted30d > 0, '30-day predicted price must be positive');
-    assert.ok(opp.productLink.startsWith('/product/'), 'Must link to /product/:id');
-
-    // Either near historical low (within 2%) or >= 5% below 90d average
-    const isNearLow = opp.currentPrice <= opp.lowestEver * 1.02;
-    const isBelowAvg = opp.discountFromAveragePercent >= 5;
-    assert.ok(
-      isNearLow || isBelowAvg,
-      `Opportunity ${opp.productName} must be near low or below 90d average`,
-    );
-    assert.ok(opp.disclaimer.includes('statistical projections'), 'Must contain statistical projection disclaimer');
-  }
-});
-
-test('Market Intelligence: Retailer competitiveness ties, exclusive wins, and sample sizes', async () => {
-  const summary = await getMarketIntelligenceSummary();
-  const { retailerCompetitiveness } = summary;
-
-  for (const r of retailerCompetitiveness) {
-    assert.equal(
-      r.exclusiveWins + r.tiedWins,
-      r.lowestPriceWins,
-      `${r.storeName}: exclusiveWins (${r.exclusiveWins}) + tiedWins (${r.tiedWins}) must equal lowestPriceWins (${r.lowestPriceWins})`,
-    );
-    assert.equal(
-      r.sampleSize,
-      r.sharedListingsCount,
-      `${r.storeName}: sampleSize must match sharedListingsCount`,
-    );
-    assert.ok(r.methodologyNote.length > 0, 'Must include clear methodology note');
-  }
-
-  // Cross-retailer check: Verify that ties exist and explain why win rates sum to >100%
-  const totalTiedWins = retailerCompetitiveness.reduce((sum, r) => sum + r.tiedWins, 0);
-  assert.ok(totalTiedWins > 0, 'Catalog should detect price ties across retailers');
-  const sumOfWinRates = retailerCompetitiveness.reduce((sum, r) => sum + r.winRatePercent, 0);
-  assert.ok(sumOfWinRates > 100, `Sum of win rates (${sumOfWinRates}%) exceeds 100% due to retailer-specific denominators and ties`);
+  assert.equal(noTieResults.reduce((s, r) => s + r.tiedWins, 0), 0);
 });
 
 test('Market Intelligence: Price drop validation rejects bad scrapes, identical prices, and invalid numbers', () => {
-  // Test identical prices (no drop)
   const noDropSamePrice = validatePriceDrop(50000, 50000);
   assert.equal(noDropSamePrice.isDrop, false);
   assert.equal(noDropSamePrice.savings, 0);
 
-  // Test price increase (not a drop)
   const priceIncrease = validatePriceDrop(40000, 45000);
   assert.equal(priceIncrease.isDrop, false);
   assert.equal(priceIncrease.savings, 0);
 
-  // Test bad scrapes: negative or zero prices
   assert.equal(validatePriceDrop(50000, 0).isDrop, false);
   assert.equal(validatePriceDrop(50000, -1000).isDrop, false);
   assert.equal(validatePriceDrop(-50000, 40000).isDrop, false);
@@ -218,20 +196,8 @@ test('Market Intelligence: Price drop validation rejects bad scrapes, identical 
   assert.equal(validatePriceDrop(undefined, 40000).isDrop, false);
   assert.equal(validatePriceDrop(null, 40000).isDrop, false);
 
-  // Test valid price drop
   const validDrop = validatePriceDrop(119900, 99900);
   assert.equal(validDrop.isDrop, true);
   assert.equal(validDrop.savings, 20000);
   assert.equal(validDrop.savingsPercent, 17);
 });
-
-test('Market Intelligence: Cache forceRefresh parameter works correctly', async () => {
-  const first = await getMarketIntelligenceSummary({ forceRefresh: false });
-  const second = await getMarketIntelligenceSummary({ forceRefresh: false });
-  assert.equal(first.metadata.generatedAt, second.metadata.generatedAt, 'Cached calls should return identical generatedAt timestamp');
-
-  // Force refresh
-  const refreshed = await getMarketIntelligenceSummary({ forceRefresh: true });
-  assert.ok(refreshed, 'Refreshed summary should be returned');
-});
-

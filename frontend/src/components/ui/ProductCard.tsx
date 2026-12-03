@@ -1,10 +1,9 @@
-import { Heart, GitCompare, Bell, TrendingDown, TrendingUp, Minus, Star, Loader2 } from "lucide-react"
-import { useState, useEffect } from "react"
+import { Heart, Bell, TrendingDown, TrendingUp, Minus, Star, Loader2 } from "lucide-react"
+import { useState } from "react"
 import { useNavigate } from "react-router"
 import Badge from "./Badge"
 import CompareButton from "./CompareButton"
 import { useAuth } from "../../context/AuthContext"
-import { api } from "../../services/api"
 import type { Product } from "../../types/product"
 
 export type { Product }

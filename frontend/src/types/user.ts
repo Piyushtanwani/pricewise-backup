@@ -7,6 +7,7 @@ export interface User {
   phone: string | null;
   role?: 'USER' | 'ADMIN';
   isBanned?: boolean;
+  hasPassword?: boolean;
   createdAt: string;
 }
 

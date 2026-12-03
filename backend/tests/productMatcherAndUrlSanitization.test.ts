@@ -126,7 +126,9 @@ describe('Fix A: Retailer URL Sanitization (serpShoppingService.ts & urlSanitize
 
   it('handles invalid or empty URLs gracefully', () => {
     assert.equal(sanitizeRetailerUrl(''), '');
-    assert.equal(sanitizeRetailerUrl('not-a-valid-url'), 'not-a-valid-url');
+    // BUG-014 fix: malformed/unsafe URLs must return '' rather than raw unvalidated input
+    assert.equal(sanitizeRetailerUrl('not-a-valid-url'), '');
+    assert.equal(sanitizeRetailerUrl('javascript:alert(1)'), '');
   });
 
   it('resolveOfferUrl unwraps Google redirect and produces clean retailer link with ASIN/PID', () => {

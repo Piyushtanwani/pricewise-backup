@@ -18,22 +18,31 @@ const OTP_EXPIRY_MS = 10 * 60 * 1000; // 10 minutes
 const MAX_ATTEMPTS = 5;
 const RESEND_COOLDOWN_MS = 60 * 1000; // 60 seconds
 
-// In-memory pending registrations keyed by normalized lowercase email
+// Local fallback map for single-instance dev/test when Redis is not configured
 const pendingRegistrations = new Map<string, PendingRegistration>();
 
-const getPendingRecord = async (email: string): Promise<PendingRegistration | undefined> => {
-  let record = pendingRegistrations.get(email);
-  if (!record) {
-    const cached = await livePriceCache.get<PendingRegistration>(`otp:${email}`);
-    if (cached) {
-      record = cached;
-      pendingRegistrations.set(email, record);
-    }
+const otpKey = (email: string) => `otp:${email}`;
+const otpAttemptsKey = (email: string) => `otp:attempts:${email}`;
+
+const assertDistributedStoreInProd = () => {
+  if (env.nodeEnv === 'production' && env.redisUrl && !livePriceCache.isRedisReady()) {
+    throw new HttpError(503, 'Verification service temporarily unavailable. Please try again shortly.');
   }
-  return record;
 };
 
-// Periodic cleanup of expired records every 5 minutes
+const getPendingRecord = async (email: string): Promise<PendingRegistration | undefined> => {
+  const cached = await livePriceCache.get<PendingRegistration>(otpKey(email));
+  if (cached) {
+    pendingRegistrations.set(email, cached);
+    return cached;
+  }
+  if (!livePriceCache.isRedisReady()) {
+    return pendingRegistrations.get(email);
+  }
+  return undefined;
+};
+
+// Periodic cleanup of expired local records every 5 minutes
 const cleanupInterval = setInterval(() => {
   const now = Date.now();
   for (const [email, record] of pendingRegistrations.entries()) {
@@ -42,14 +51,13 @@ const cleanupInterval = setInterval(() => {
     }
   }
 }, 5 * 60 * 1000);
-cleanupInterval.unref(); // Do not block Node event loop
+cleanupInterval.unref();
 
 /**
  * Computes a secure HMAC-SHA256 hash of the OTP code
  */
 export const hashOtp = (otp: string): string => {
-  const secret = env.jwtSecret || 'pricewise_otp_secure_secret_fallback';
-  return crypto.createHmac('sha256', secret).update(otp).digest('hex');
+  return crypto.createHmac('sha256', env.jwtSecret).update(otp).digest('hex');
 };
 
 /**
@@ -67,11 +75,14 @@ export const createPendingRegistration = async (params: {
   email: string;
   password: string;
 }): Promise<{ otp: string; expiresAt: Date }> => {
+  assertDistributedStoreInProd();
+
   const normalizedEmail = params.email.trim().toLowerCase();
   const passwordHash = await bcrypt.hash(params.password, 10);
   const otp = generateNumericOtp();
   const otpHash = hashOtp(otp);
   const now = Date.now();
+  const ttlSeconds = Math.ceil(OTP_EXPIRY_MS / 1000);
 
   const newRecord: PendingRegistration = {
     name: params.name.trim(),
@@ -83,7 +94,8 @@ export const createPendingRegistration = async (params: {
     lastSentAt: now,
   };
   pendingRegistrations.set(normalizedEmail, newRecord);
-  await livePriceCache.set(`otp:${normalizedEmail}`, newRecord, Math.ceil(OTP_EXPIRY_MS / 1000));
+  await livePriceCache.set(otpKey(normalizedEmail), newRecord, ttlSeconds);
+  await livePriceCache.del(otpAttemptsKey(normalizedEmail));
 
   return {
     otp,
@@ -95,6 +107,8 @@ export const createPendingRegistration = async (params: {
  * Resends a registration OTP respecting the 60-second cooldown
  */
 export const resendRegistrationOtp = async (email: string): Promise<{ otp: string; expiresAt: Date }> => {
+  assertDistributedStoreInProd();
+
   const normalizedEmail = email.trim().toLowerCase();
   const existing = await getPendingRecord(normalizedEmail);
 
@@ -110,12 +124,18 @@ export const resendRegistrationOtp = async (email: string): Promise<{ otp: strin
   }
 
   const otp = generateNumericOtp();
-  existing.otpHash = hashOtp(otp);
-  existing.expiresAt = now + OTP_EXPIRY_MS;
-  existing.attempts = 0;
-  existing.lastSentAt = now;
-  pendingRegistrations.set(normalizedEmail, existing);
-  await livePriceCache.set(`otp:${normalizedEmail}`, existing, Math.ceil(OTP_EXPIRY_MS / 1000));
+  const ttlSeconds = Math.ceil(OTP_EXPIRY_MS / 1000);
+  const updated: PendingRegistration = {
+    ...existing,
+    otpHash: hashOtp(otp),
+    expiresAt: now + OTP_EXPIRY_MS,
+    attempts: 0,
+    lastSentAt: now,
+  };
+
+  pendingRegistrations.set(normalizedEmail, updated);
+  await livePriceCache.set(otpKey(normalizedEmail), updated, ttlSeconds);
+  await livePriceCache.del(otpAttemptsKey(normalizedEmail));
 
   return {
     otp,
@@ -124,13 +144,15 @@ export const resendRegistrationOtp = async (email: string): Promise<{ otp: strin
 };
 
 /**
- * Verifies the OTP code for a pending registration.
- * On success, removes the pending record and returns user details to be persisted.
+ * Verifies the OTP code for a pending registration using atomic distributed counters
+ * and single-use atomic consumption.
  */
 export const verifyRegistrationOtp = async (
   email: string,
   submittedOtp: string,
 ): Promise<{ name: string; email: string; passwordHash: string }> => {
+  assertDistributedStoreInProd();
+
   const normalizedEmail = email.trim().toLowerCase();
   const record = await getPendingRecord(normalizedEmail);
 
@@ -141,12 +163,16 @@ export const verifyRegistrationOtp = async (
   const now = Date.now();
   if (record.expiresAt < now) {
     pendingRegistrations.delete(normalizedEmail);
+    await livePriceCache.del(otpKey(normalizedEmail));
+    await livePriceCache.del(otpAttemptsKey(normalizedEmail));
     throw new HttpError(400, 'Verification code has expired. Please request a new code.');
   }
 
-  if (record.attempts >= MAX_ATTEMPTS) {
+  const currentAttempts = (await livePriceCache.get<number>(otpAttemptsKey(normalizedEmail))) ?? record.attempts ?? 0;
+  if (currentAttempts >= MAX_ATTEMPTS) {
     pendingRegistrations.delete(normalizedEmail);
-    await livePriceCache.del(`otp:${normalizedEmail}`);
+    await livePriceCache.del(otpKey(normalizedEmail));
+    await livePriceCache.del(otpAttemptsKey(normalizedEmail));
     throw new HttpError(429, 'Too many invalid attempts. For your security, this code has been invalidated. Please register again.');
   }
 
@@ -159,26 +185,36 @@ export const verifyRegistrationOtp = async (
   const isMatch = submittedBuffer.length === storedBuffer.length && crypto.timingSafeEqual(submittedBuffer, storedBuffer);
 
   if (!isMatch) {
-    record.attempts += 1;
-    const remaining = MAX_ATTEMPTS - record.attempts;
+    const remainingTtlSeconds = Math.max(1, Math.ceil((record.expiresAt - now) / 1000));
+    const nextAttempts = await livePriceCache.atomicIncrementCounter(
+      otpAttemptsKey(normalizedEmail),
+      remainingTtlSeconds,
+    );
+    record.attempts = nextAttempts;
+
+    const remaining = MAX_ATTEMPTS - nextAttempts;
     if (remaining <= 0) {
       pendingRegistrations.delete(normalizedEmail);
-      await livePriceCache.del(`otp:${normalizedEmail}`);
+      await livePriceCache.del(otpKey(normalizedEmail));
+      await livePriceCache.del(otpAttemptsKey(normalizedEmail));
       throw new HttpError(400, 'Invalid verification code. Maximum attempts exceeded. Please register again.');
     }
-    const ttlSeconds = Math.max(1, Math.ceil((record.expiresAt - now) / 1000));
-    await livePriceCache.set(`otp:${normalizedEmail}`, record, ttlSeconds);
     throw new HttpError(400, `Invalid verification code. ${remaining} attempt${remaining === 1 ? '' : 's'} remaining.`);
   }
 
-  // Verification successful: consume and clear single-use OTP
+  // Verification successful: atomically consume and clear single-use OTP
   pendingRegistrations.delete(normalizedEmail);
-  await livePriceCache.del(`otp:${normalizedEmail}`);
+  const consumed = await livePriceCache.getAndDelete<PendingRegistration>(otpKey(normalizedEmail));
+  await livePriceCache.del(otpAttemptsKey(normalizedEmail));
+
+  if (!consumed) {
+    throw new HttpError(400, 'Verification code has already been used or expired. Please sign up again.');
+  }
 
   return {
-    name: record.name,
-    email: record.email,
-    passwordHash: record.passwordHash,
+    name: consumed.name,
+    email: consumed.email,
+    passwordHash: consumed.passwordHash,
   };
 };
 
@@ -189,6 +225,11 @@ export const getPendingRegistration = (email: string): PendingRegistration | und
   return pendingRegistrations.get(email.trim().toLowerCase());
 };
 
-export const clearAllPendingRegistrations = (): void => {
+export const clearAllPendingRegistrations = async (): Promise<void> => {
+  const keys = Array.from(pendingRegistrations.keys());
   pendingRegistrations.clear();
+  for (const email of keys) {
+    await livePriceCache.del(otpKey(email));
+    await livePriceCache.del(otpAttemptsKey(email));
+  }
 };

@@ -1,5 +1,5 @@
 import { Link, useLocation } from "react-router"
-import { Bot, Sparkles } from "lucide-react"
+import { Bot } from "lucide-react"
 
 export default function FloatingAssistantButton() {
   const location = useLocation()

@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import { livePriceCache } from '../utils/cache';
 
 /**
  * Standard HTTP security headers without requiring external dependencies.
@@ -17,16 +18,33 @@ interface RateLimitRecord {
   resetAt: number;
 }
 
+const MAX_LOCAL_RATE_LIMIT_ENTRIES = 10_000;
+
+export const resolveClientIp = (req: Request): string => {
+  // Rely exclusively on Express's trusted req.ip (governed by app.set('trust proxy', ...))
+  // Never directly trust raw client-supplied X-Forwarded-For headers.
+  const raw = req.ip || req.socket?.remoteAddress || '127.0.0.1';
+  return raw.startsWith('::ffff:') ? raw.slice(7) : raw;
+};
+
 /**
- * In-memory sliding-window rate limiter per client IP.
+ * Sliding-window rate limiter per trusted client IP.
+ * Uses Redis INCR/EXPIRE when connected for distributed serverless safety,
+ * with a bounded in-memory fallback for local development.
  */
 export const createRateLimiter = (options: {
   windowMs: number;
   maxRequests: number;
   message?: string;
+  prefix?: string;
 }) => {
   const store = new Map<string, RateLimitRecord>();
-  const { windowMs, maxRequests, message = 'Too many requests, please try again later.' } = options;
+  const {
+    windowMs,
+    maxRequests,
+    message = 'Too many requests, please try again later.',
+    prefix = 'rl',
+  } = options;
 
   // Periodically clean up expired entries every 5 minutes
   const cleanupTimer = setInterval(() => {
@@ -39,17 +57,37 @@ export const createRateLimiter = (options: {
   }, 5 * 60 * 1000);
   cleanupTimer.unref();
 
-  return (req: Request, res: Response, next: NextFunction): void => {
-    // In production or behind proxies, use x-forwarded-for if available
-    const rawIp = req.headers['x-forwarded-for'];
-    const clientIp = typeof rawIp === 'string'
-      ? rawIp.split(',')[0].trim()
-      : req.socket.remoteAddress || '127.0.0.1';
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    const clientIp = resolveClientIp(req);
+    const windowSec = Math.max(1, Math.ceil(windowMs / 1000));
+    const distributed = await livePriceCache.incrementRateLimit(
+      `${prefix}:${clientIp}`,
+      windowSec,
+    );
+
+    if (distributed !== null) {
+      if (distributed.count > maxRequests) {
+        const retryAfterSec = Math.max(1, distributed.ttlSeconds);
+        res.setHeader('Retry-After', retryAfterSec);
+        res.setHeader('X-RateLimit-Limit', maxRequests);
+        res.setHeader('X-RateLimit-Remaining', 0);
+        res.status(429).json({ message });
+        return;
+      }
+      res.setHeader('X-RateLimit-Limit', maxRequests);
+      res.setHeader('X-RateLimit-Remaining', Math.max(0, maxRequests - distributed.count));
+      next();
+      return;
+    }
 
     const now = Date.now();
     const record = store.get(clientIp);
 
     if (!record || record.resetAt <= now) {
+      if (store.size >= MAX_LOCAL_RATE_LIMIT_ENTRIES) {
+        const oldestKey = store.keys().next().value;
+        if (oldestKey !== undefined) store.delete(oldestKey);
+      }
       store.set(clientIp, { count: 1, resetAt: now + windowMs });
       res.setHeader('X-RateLimit-Limit', maxRequests);
       res.setHeader('X-RateLimit-Remaining', maxRequests - 1);
@@ -73,10 +111,11 @@ export const createRateLimiter = (options: {
   };
 };
 
-// Rate limiter for authentication attempts: 20 requests per 15 minutes
+// Rate limiter for authentication attempts: 25 requests per 15 minutes
 export const authRateLimiter = createRateLimiter({
   windowMs: 15 * 60 * 1000,
   maxRequests: 25,
+  prefix: 'rl:auth',
   message: 'Too many login or registration attempts. Please try again after 15 minutes.',
 });
 
@@ -84,5 +123,6 @@ export const authRateLimiter = createRateLimiter({
 export const emailAlertRateLimiter = createRateLimiter({
   windowMs: 60 * 1000,
   maxRequests: 10,
+  prefix: 'rl:email',
   message: 'Too many price alert requests. Please slow down and try again shortly.',
 });

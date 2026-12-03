@@ -38,6 +38,26 @@ export default defineConfig(({ mode }) => {
               if (id.includes('recharts') || id.includes('d3-')) {
                 return 'vendor-charts';
               }
+              if (id.includes('@supabase')) {
+                return 'vendor-supabase';
+              }
+              if (
+                id.includes('react-markdown') ||
+                id.includes('remark-') ||
+                id.includes('rehype-') ||
+                id.includes('unified') ||
+                id.includes('micromark') ||
+                id.includes('mdast') ||
+                id.includes('hast')
+              ) {
+                return 'vendor-markdown';
+              }
+              if (id.includes('react-router')) {
+                return 'vendor-router';
+              }
+              if (id.includes('/react-dom/') || id.includes('\\react-dom\\') || id.includes('/react/') || id.includes('\\react\\')) {
+                return 'vendor-react';
+              }
               return 'vendor';
             }
           },

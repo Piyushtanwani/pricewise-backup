@@ -302,6 +302,9 @@ export const checkActivePriceAlerts = async (options?: {
     }
 
     // --- 2B. Price Drop Evaluation ---
+    if ((alert as any).notifyPrice === false || alert.targetPrice <= 0) {
+      continue;
+    }
     let previousPrice: number | null = null;
     if (alert.lastCheckedPrice !== null && alert.lastCheckedPrice !== currentPrice) {
       previousPrice = alert.lastCheckedPrice;

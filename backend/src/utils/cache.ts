@@ -137,6 +137,90 @@ class RedisCacheService {
     return this.del(key);
   }
 
+  isRedisConfigured(): boolean {
+    return Boolean(this.redis);
+  }
+
+  isRedisReady(): boolean {
+    return Boolean(this.isConnected && this.redis);
+  }
+
+  /**
+   * Atomically increments a distributed rate-limit counter using Redis INCR + EXPIRE.
+   * Returns null when Redis is not connected so caller can use local fallback.
+   */
+  async incrementRateLimit(key: string, windowSeconds: number): Promise<{ count: number; ttlSeconds: number } | null> {
+    if (!this.isConnected || !this.redis) return null;
+    try {
+      const count = await this.redis.incr(key);
+      if (count === 1) {
+        await this.redis.expire(key, windowSeconds);
+      }
+      const ttl = await this.redis.ttl(key);
+      return {
+        count,
+        ttlSeconds: ttl > 0 ? ttl : windowSeconds,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Atomically increments a counter in Redis (preserving original expiration) or in-memory fallback.
+   * Used for OTP failed attempt tracking without read-modify-write races.
+   */
+  async atomicIncrementCounter(key: string, ttlSeconds: number): Promise<number> {
+    if (this.isConnected && this.redis) {
+      // Lua script: INCR key; if new (1), set EXPIRE; else preserve existing TTL
+      const script = `
+        local c = redis.call('INCR', KEYS[1])
+        if c == 1 then
+          redis.call('EXPIRE', KEYS[1], tonumber(ARGV[1]))
+        end
+        return c
+      `;
+      const result = await this.redis.eval(script, 1, key, String(Math.max(1, ttlSeconds)));
+      return Number(result);
+    }
+
+    const existingRaw = this.memoryFallback.get(key);
+    const nextCount = (existingRaw ? Number(existingRaw) || 0 : 0) + 1;
+    // Preserve remaining TTL if already present in memoryFallback; otherwise set ttlSeconds
+    this.memoryFallback.set(key, String(nextCount), existingRaw ? undefined : ttlSeconds * 1000);
+    return nextCount;
+  }
+
+  /**
+   * Atomically consumes a key in Redis (GETDEL) or in-memory fallback so OTPs cannot be double-consumed concurrently.
+   */
+  async getAndDelete<T>(key: string): Promise<T | null> {
+    if (this.isConnected && this.redis) {
+      const lua = `
+        local v = redis.call('GET', KEYS[1])
+        if v then redis.call('DEL', KEYS[1]) end
+        return v
+      `;
+      const raw = (await this.redis.eval(lua, 1, key)) as string | null;
+      this.memoryFallback.delete(key);
+      if (!raw) return null;
+      try {
+        return JSON.parse(raw) as T;
+      } catch {
+        return null;
+      }
+    }
+
+    const fallback = this.memoryFallback.get(key);
+    this.memoryFallback.delete(key);
+    if (!fallback) return null;
+    try {
+      return JSON.parse(fallback) as T;
+    } catch {
+      return null;
+    }
+  }
+
   async invalidatePattern(pattern: string): Promise<void> {
     this.memoryFallback.clear();
     try {

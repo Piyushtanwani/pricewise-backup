@@ -20,6 +20,7 @@ const publicUser = (user: {
   phone: string | null;
   role?: string;
   isBanned?: boolean;
+  hasPassword?: boolean;
   createdAt: Date;
 }) => ({
   id: user.id,
@@ -28,6 +29,7 @@ const publicUser = (user: {
   phone: user.phone,
   role: (user.role as 'USER' | 'ADMIN') || 'USER',
   isBanned: Boolean(user.isBanned),
+  hasPassword: user.hasPassword ?? true,
   createdAt: user.createdAt.toISOString(),
 });
 

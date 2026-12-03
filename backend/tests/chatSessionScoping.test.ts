@@ -2,10 +2,22 @@ import './setup';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { signToken, authenticateToken, optionalAuth } from '../src/middlewares/auth';
+import prisma from '../src/utils/prisma';
 import { getAIAssistantChat } from '../src/controllers/intelligenceController';
 import type { Request, Response } from 'express';
 
-test('Chat Session Management: authenticateToken enforces user identity for AI chat endpoint', () => {
+test('Chat Session Management: authenticateToken enforces user identity for AI chat endpoint', async (t) => {
+  const origFindUnique = prisma.user.findUnique;
+  t.after(() => {
+    prisma.user.findUnique = origFindUnique;
+  });
+  prisma.user.findUnique = (async () => ({
+    id: 'usr-alice-1234',
+    email: 'alice@example.com',
+    role: 'USER',
+    isBanned: false,
+  })) as any;
+
   const user = { id: 'usr-alice-1234', email: 'alice@example.com' };
   const token = signToken(user);
 
@@ -16,7 +28,7 @@ test('Chat Session Management: authenticateToken enforces user identity for AI c
   let nextCalled = false;
   const mockNext = () => { nextCalled = true; };
 
-  authenticateToken(mockReq as Request, mockRes as Response, mockNext);
+  await authenticateToken(mockReq as Request, mockRes as Response, mockNext);
 
   assert.equal(nextCalled, true);
   assert.ok(mockReq.user);
@@ -24,7 +36,7 @@ test('Chat Session Management: authenticateToken enforces user identity for AI c
   assert.equal(mockReq.user?.email, 'alice@example.com');
 });
 
-test('Chat Session Management: authenticateToken rejects unauthenticated requests with 401', () => {
+test('Chat Session Management: authenticateToken rejects unauthenticated requests with 401', async () => {
   const mockReq: Partial<Request> = { headers: {} };
   let statusCode = 0;
   let jsonBody: any = null;
@@ -41,7 +53,7 @@ test('Chat Session Management: authenticateToken rejects unauthenticated request
   let nextCalled = false;
   const mockNext = () => { nextCalled = true; };
 
-  authenticateToken(mockReq as Request, mockRes as Response, mockNext);
+  await authenticateToken(mockReq as Request, mockRes as Response, mockNext);
 
   assert.equal(nextCalled, false);
   assert.equal(statusCode, 401);

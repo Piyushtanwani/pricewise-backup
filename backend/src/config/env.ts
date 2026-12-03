@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import dotenv from 'dotenv';
 
 dotenv.config();
@@ -14,14 +15,63 @@ const num = (key: string, fallback: number): number => {
   return value;
 };
 
-const jwtSecret = str('JWT_SECRET', 'pricewise-dev-secret-key-32chars-min-length-12345');
-if (!process.env.JWT_SECRET) {
-  console.warn('[Config] Warning: JWT_SECRET not set in environment. Using default fallback.');
-}
+const KNOWN_WEAK_JWT_SECRETS = new Set([
+  'pricewise-dev-secret-key-32chars-min-length-12345',
+  'your-super-secret-jwt-key-change-in-production',
+  'changeme',
+  'secret',
+  'jwt-secret',
+  'default',
+  'test',
+  '123456',
+]);
+
+export const resolveJwtSecret = (rawSecret?: string, nodeEnv = 'development'): string => {
+  const secret = (rawSecret ?? '').trim();
+  const isProd = nodeEnv.toLowerCase() === 'production';
+
+  if (isProd) {
+    if (!secret) {
+      throw new Error('FATAL: JWT_SECRET must be explicitly configured in production.');
+    }
+    if (secret.length < 32) {
+      throw new Error('FATAL: JWT_SECRET must be at least 32 characters long in production.');
+    }
+    if (KNOWN_WEAK_JWT_SECRETS.has(secret.toLowerCase()) || KNOWN_WEAK_JWT_SECRETS.has(secret)) {
+      throw new Error('FATAL: JWT_SECRET cannot be a known placeholder or default secret in production.');
+    }
+    return secret;
+  }
+
+  if (secret) {
+    if (secret.length < 32) {
+      console.warn('[Config] Warning: JWT_SECRET is shorter than 32 characters. Use a 32+ char random secret.');
+    }
+    return secret;
+  }
+
+  console.warn('[Config] Warning: JWT_SECRET not set. Generated an ephemeral random secret for this process.');
+  return crypto.randomBytes(32).toString('hex');
+};
+
+const parseTrustProxy = (raw: string, nodeEnv: string): boolean | number | string => {
+  if (!raw) {
+    return nodeEnv === 'production' || Boolean(process.env.VERCEL) ? 1 : false;
+  }
+  if (raw === 'true') return true;
+  if (raw === 'false') return false;
+  const asNum = Number(raw);
+  if (Number.isInteger(asNum) && asNum >= 0) return asNum;
+  return raw;
+};
+
+const nodeEnv = str('NODE_ENV', 'development');
+const jwtSecret = resolveJwtSecret(process.env.JWT_SECRET, nodeEnv);
 
 export const env = {
   port: num('PORT', 5000),
-  nodeEnv: str('NODE_ENV', 'development'),
+  nodeEnv,
+  trustProxy: parseTrustProxy(str('TRUST_PROXY', ''), nodeEnv),
   corsOrigins: str('CORS_ORIGIN', 'http://localhost:5173')
     .split(',')
     .map((origin) => origin.trim())

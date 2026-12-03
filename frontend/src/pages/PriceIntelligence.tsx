@@ -1,17 +1,16 @@
 import { useState, useEffect } from "react"
-import { useNavigate, Link } from "react-router"
+import { Link } from "react-router"
 import {
   TrendingDown, TrendingUp, Sparkles, Info, Loader2, ArrowUpRight,
   ShieldCheck, AlertCircle, RefreshCw, BarChart3, Store as StoreIcon,
-  Activity, CheckCircle2, Percent, ArrowDownRight, ExternalLink
+  Activity, ExternalLink
 } from "lucide-react"
 import {
-  AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid,
-  Legend
+  AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer, CartesianGrid
 } from "recharts"
 import Badge from "../components/ui/Badge"
 import { api } from "../services/api"
-import type { MarketIntelligenceSummary, VerifiedPriceDrop } from "../types/product"
+import type { MarketIntelligenceSummary } from "../types/product"
 
 const fmt = (n: number) => "₹" + Math.round(n).toLocaleString("en-IN")
 
@@ -35,7 +34,6 @@ const resolveImageUrl = (imageUrl: string | null | undefined, brand?: string) =>
 }
 
 export default function PriceIntelligence() {
-  const navigate = useNavigate()
   const [data, setData] = useState<MarketIntelligenceSummary | null>(null)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
@@ -107,7 +105,7 @@ export default function PriceIntelligence() {
 
   return (
     <div className="min-h-screen bg-[#f4f6fb] pt-14">
-      <div className="max-w-[1440px] mx-auto px-6 py-6">
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-4 sm:py-6">
 
         {/* Hero Header */}
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-6">

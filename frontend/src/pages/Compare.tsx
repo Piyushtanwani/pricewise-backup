@@ -483,7 +483,7 @@ export default function Compare() {
 
   return (
     <div className="min-h-screen bg-[#f4f6fb] pt-14">
-      <div className="max-w-[1440px] mx-auto px-6 py-6">
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-4 sm:py-6">
         {compareProducts.length === 0 ? (
           /* Empty State View */
           <div className="pt-16 max-w-lg mx-auto text-center">

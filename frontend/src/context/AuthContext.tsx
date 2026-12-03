@@ -31,6 +31,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [loading, setLoading] = useState<boolean>(true);
   const [wishlistIds, setWishlistIds] = useState<Set<string>>(new Set());
   const [watchlistIds, setWatchlistIds] = useState<Set<string>>(new Set());
+  const authGenerationRef = React.useRef(0);
+  const refreshInFlightRef = React.useRef<Promise<void> | null>(null);
 
   const refreshSavedState = useCallback(async () => {
     const token = localStorage.getItem('token') || localStorage.getItem('auth_token');
@@ -66,54 +68,77 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   }, []);
 
   const refreshUser = useCallback(async () => {
-    let token = localStorage.getItem('token') || localStorage.getItem('auth_token');
+    if (refreshInFlightRef.current) {
+      return refreshInFlightRef.current;
+    }
 
-    // Check if returning from Supabase OAuth redirect flow
-    if (!token && supabase) {
-      try {
-        const { data } = await supabase.auth.getSession();
-        if (data?.session) {
-          const providerToken = data.session.provider_token;
-          const accessToken = data.session.access_token;
-          const res = await api.googleAuth({
-            accessToken: providerToken || accessToken,
-            credential: (data.session as any).provider_id_token || undefined,
-          });
-          if (res?.token) {
-            token = res.token;
-            setUser(res.user);
-            await refreshSavedState();
-            setLoading(false);
-            return;
+    const generation = authGenerationRef.current;
+    const task = (async () => {
+      let token = localStorage.getItem('token') || localStorage.getItem('auth_token');
+
+      // Check if returning from Supabase OAuth redirect flow using ONLY valid Google provider tokens
+      if (!token && supabase) {
+        try {
+          const { data } = await supabase.auth.getSession();
+          if (authGenerationRef.current !== generation) return;
+          if (data?.session) {
+            const providerToken = data.session.provider_token;
+            const providerIdToken = (data.session as any).provider_id_token as string | undefined;
+            if (providerToken || providerIdToken) {
+              const res = await api.googleAuth({
+                accessToken: providerToken || undefined,
+                credential: providerIdToken || undefined,
+              });
+              if (authGenerationRef.current !== generation) return;
+              if (res?.token) {
+                token = res.token;
+                setUser(res.user);
+                await refreshSavedState();
+                setLoading(false);
+                return;
+              }
+            }
           }
+        } catch (err) {
+          console.warn('Failed to restore Supabase session:', err);
         }
-      } catch (err) {
-        console.warn('Failed to restore Supabase session:', err);
       }
-    }
 
-    if (!token) {
-      setUser(null);
-      setWishlistIds(new Set());
-      setWatchlistIds(new Set());
-      setLoading(false);
-      return;
-    }
+      if (authGenerationRef.current !== generation) return;
 
-    try {
-      const data = await api.getMe();
-      setUser(data.user);
-      await refreshSavedState();
-    } catch {
-      console.warn('Session expired or invalid, clearing local session.');
-      localStorage.removeItem('token');
-      localStorage.removeItem('auth_token');
-      setUser(null);
-      setWishlistIds(new Set());
-      setWatchlistIds(new Set());
-    } finally {
-      setLoading(false);
-    }
+      if (!token) {
+        setUser(null);
+        setWishlistIds(new Set());
+        setWatchlistIds(new Set());
+        setLoading(false);
+        return;
+      }
+
+      try {
+        const data = await api.getMe();
+        if (authGenerationRef.current !== generation) return;
+        setUser(data.user);
+        await refreshSavedState();
+      } catch {
+        if (authGenerationRef.current !== generation) return;
+        console.warn('Session expired or invalid, clearing local session.');
+        localStorage.removeItem('token');
+        localStorage.removeItem('auth_token');
+        setUser(null);
+        setWishlistIds(new Set());
+        setWatchlistIds(new Set());
+      } finally {
+        if (authGenerationRef.current === generation) {
+          setLoading(false);
+        }
+      }
+    })();
+
+    refreshInFlightRef.current = task.finally(() => {
+      refreshInFlightRef.current = null;
+    });
+
+    return refreshInFlightRef.current;
   }, [refreshSavedState]);
 
   useEffect(() => {
@@ -145,9 +170,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const logout = () => {
+    authGenerationRef.current += 1;
+    const currentId = user?.id;
     api.logout();
     try {
       localStorage.removeItem('pricewise_shopping_assistant_history');
+      if (currentId) {
+        localStorage.removeItem(`pricewise_chat_history_user_${currentId}`);
+      }
       sessionStorage.removeItem('pricewise_guest_chat_session');
     } catch {
       // Ignore storage errors
@@ -155,6 +185,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setUser(null);
     setWishlistIds(new Set());
     setWatchlistIds(new Set());
+    setLoading(false);
+
+    if (supabase) {
+      supabase.auth.signOut().catch((err) => {
+        console.warn('Supabase signOut failed during logout:', err);
+      });
+    }
   };
 
   const isWishlisted = useCallback((productId: string) => wishlistIds.has(productId), [wishlistIds]);

@@ -1,9 +1,9 @@
 import { useState, useRef, useEffect, useCallback } from "react"
 import { Link, useNavigate, useLocation } from "react-router"
 import {
-  Search, Heart, Bell, User, ChevronDown, GitCompare, X,
+  Search, Heart, Bell, User, ChevronDown, GitCompare,
   Home, Compass, BarChart2, Sparkles, Settings, LogOut, ListChecks,
-  AlertCircle, Check, Loader2, Bot, ShieldCheck
+  Loader2, Bot, ShieldCheck
 } from "lucide-react"
 import { useAuth } from "../../context/AuthContext"
 import { useCompareAction } from "../../hooks/useCompareAction"
@@ -20,7 +20,7 @@ const navLinks = [
 ]
 
 export default function Navbar() {
-  const [searchOpen, setSearchOpen] = useState(false)
+  const [mobileSearchOpen, setMobileSearchOpen] = useState(false)
   const [query, setQuery] = useState("")
   const [profileOpen, setProfileOpen] = useState(false)
   const [notifOpen, setNotifOpen] = useState(false)
@@ -61,11 +61,10 @@ export default function Navbar() {
     const handler = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key === "k") {
         e.preventDefault()
-        setSearchOpen(true)
         searchRef.current?.focus()
       }
       if (e.key === "Escape") {
-        setSearchOpen(false)
+        setMobileSearchOpen(false)
         setProfileOpen(false)
         setNotifOpen(false)
       }
@@ -79,7 +78,7 @@ export default function Navbar() {
     if (query.trim()) {
       navigate(`/search?q=${encodeURIComponent(query.trim())}`)
       setQuery("")
-      setSearchOpen(false)
+      setMobileSearchOpen(false)
     }
   }
 
@@ -125,13 +124,13 @@ export default function Navbar() {
   return (
     <>
       <nav className="fixed top-0 left-0 right-0 z-50 bg-white/95 backdrop-blur-md border-b border-slate-200">
-        <div className="max-w-[1440px] mx-auto px-6 h-14 flex items-center gap-6">
+        <div className="max-w-[1440px] mx-auto px-3 sm:px-6 h-14 flex items-center gap-2 sm:gap-6">
           {/* Logo */}
           <Link to="/" className="flex items-center shrink-0 hover:opacity-95 transition-opacity" aria-label="PriceWise Home">
             <img
               src="/logo.png"
               alt="PriceWise"
-              className="h-8 md:h-9 w-auto object-contain select-none"
+              className="h-7 sm:h-8 md:h-9 w-auto object-contain select-none"
             />
           </Link>
 
@@ -215,7 +214,21 @@ export default function Navbar() {
             </span>
           </form>
 
-          <div className="ml-auto flex items-center gap-2">
+          <div className="ml-auto flex items-center gap-1 sm:gap-2">
+            {/* Mobile Search Toggle */}
+            <button
+              type="button"
+              onClick={() => {
+                setMobileSearchOpen((prev) => !prev)
+                setNotifOpen(false)
+                setProfileOpen(false)
+              }}
+              className="md:hidden p-2 rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors cursor-pointer"
+              aria-label="Toggle Search"
+            >
+              <Search size={18} />
+            </button>
+
             {/* Notification Bell */}
             <div className="relative">
               <button
@@ -237,7 +250,7 @@ export default function Navbar() {
 
               {/* Notification Popover Dropdown */}
               {notifOpen && (
-                <div className="absolute right-0 top-full mt-2 w-80 sm:w-96 bg-white rounded-2xl border border-slate-200 shadow-xl py-2 z-50 overflow-hidden">
+                <div className="fixed inset-x-3 top-16 sm:inset-x-auto sm:absolute sm:right-0 sm:top-full sm:mt-2 sm:w-96 bg-white rounded-2xl border border-slate-200 shadow-xl py-2 z-50 overflow-hidden">
                   <div className="px-4 py-2.5 border-b border-slate-100 flex items-center justify-between">
                     <div>
                       <h3 className="text-sm font-bold text-slate-900">Notifications</h3>
@@ -438,10 +451,35 @@ export default function Navbar() {
             )}
           </div>
         </div>
+
+        {/* Mobile Expandable Search Bar */}
+        {mobileSearchOpen && (
+          <div className="md:hidden border-t border-slate-100 px-3 py-2 bg-white">
+            <form
+              onSubmit={handleSearch}
+              className="flex items-center gap-2 bg-slate-100 rounded-xl px-3 py-2 border border-slate-200 focus-within:border-indigo-300 focus-within:bg-white"
+            >
+              <Search size={15} className="text-slate-400 shrink-0" />
+              <input
+                autoFocus
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="Search phones, brands, specs..."
+                className="flex-1 bg-transparent text-sm text-slate-700 placeholder:text-slate-400 outline-none min-w-0"
+              />
+              <button
+                type="submit"
+                className="text-xs font-semibold text-white bg-indigo-600 px-2.5 py-1 rounded-lg shrink-0"
+              >
+                Go
+              </button>
+            </form>
+          </div>
+        )}
       </nav>
 
       {/* Mobile Bottom Nav */}
-      <div className="fixed bottom-0 left-0 right-0 z-50 lg:hidden bg-white/95 backdrop-blur-md border-t border-slate-200">
+      <div className="fixed bottom-0 left-0 right-0 z-50 lg:hidden bg-white/95 backdrop-blur-md border-t border-slate-200 pb-[env(safe-area-inset-bottom)]">
         <div className="grid grid-cols-6 h-14">
           {[
             { to: "/", label: "Home", icon: Home },
@@ -457,7 +495,7 @@ export default function Navbar() {
                   key={to}
                   type="button"
                   onClick={() => handleCompare()}
-                  className={`flex flex-col items-center justify-center gap-0.5 text-xs transition-colors relative cursor-pointer ${
+                  className={`flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-xs leading-none px-0.5 transition-colors relative cursor-pointer ${
                     isActive(to) ? "text-indigo-600 font-semibold" : "text-slate-400"
                   }`}
                 >
@@ -469,7 +507,7 @@ export default function Navbar() {
                       </span>
                     )}
                   </div>
-                  <span>{label}</span>
+                  <span className="truncate max-w-full">{label}</span>
                 </button>
               )
             }
@@ -477,12 +515,12 @@ export default function Navbar() {
               <Link
                 key={to}
                 to={to}
-                className={`flex flex-col items-center justify-center gap-0.5 text-xs transition-colors ${
+                className={`flex flex-col items-center justify-center gap-0.5 text-[10px] sm:text-xs leading-none px-0.5 transition-colors ${
                   isActive(to) ? "text-indigo-600 font-semibold" : "text-slate-400"
                 }`}
               >
                 <Icon size={18} />
-                {label}
+                <span className="truncate max-w-full">{label}</span>
               </Link>
             )
           })}

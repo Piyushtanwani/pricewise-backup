@@ -27,7 +27,7 @@ const readToken = (req: Request): string | undefined => {
 };
 
 export const verifyToken = (token: string): AuthUser => {
-  const decoded = jwt.verify(token, env.jwtSecret);
+  const decoded = jwt.verify(token, env.jwtSecret, { algorithms: ['HS256'] });
   if (typeof decoded === 'string' || typeof decoded.id !== 'string' || typeof decoded.email !== 'string') {
     throw new Error('Malformed token payload');
   }
@@ -37,20 +37,45 @@ const verify = verifyToken;
 
 export const signToken = (user: AuthUser): string =>
   jwt.sign({ id: user.id, email: user.email, role: user.role || 'USER' }, env.jwtSecret, {
+    algorithm: 'HS256',
     expiresIn: env.jwtExpiresIn as jwt.SignOptions['expiresIn'],
   });
 
-export const authenticateToken = (req: Request, res: Response, next: NextFunction): void => {
+export const authenticateToken = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   const token = readToken(req);
   if (!token) {
     res.status(401).json({ message: 'No token provided' });
     return;
   }
+  let decoded: AuthUser;
   try {
-    req.user = verify(token);
-    next();
+    decoded = verify(token);
   } catch {
     res.status(401).json({ message: 'Invalid or expired token' });
+    return;
+  }
+
+  try {
+    const dbUser = await prisma.user.findUnique({
+      where: { id: decoded.id },
+      select: { id: true, email: true, role: true, isBanned: true },
+    });
+    if (!dbUser) {
+      res.status(401).json({ message: 'Account no longer exists' });
+      return;
+    }
+    if (dbUser.isBanned) {
+      res.status(403).json({ message: 'Your account has been suspended' });
+      return;
+    }
+    req.user = {
+      id: dbUser.id,
+      email: dbUser.email,
+      role: (dbUser.role as 'USER' | 'ADMIN') || 'USER',
+    };
+    next();
+  } catch {
+    res.status(500).json({ message: 'Authentication verification failed' });
   }
 };
 

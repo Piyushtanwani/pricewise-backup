@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react"
+import { useState, useEffect, useRef } from "react"
 import { Link, useNavigate } from "react-router"
 import { Settings as SettingsIcon, Bell, Shield, User, Database, Loader2, CheckCircle2, AlertCircle, Trash2 } from "lucide-react"
 import { useAuth } from "../context/AuthContext"
@@ -60,8 +60,11 @@ export default function Settings() {
     recommendationsInApp: true,
     weeklyDigest: false,
   })
-  const [savingPrefs, setSavingPrefs] = useState(false)
+  const [pendingPrefs, setPendingPrefs] = useState<Partial<Record<keyof NotificationPrefs, boolean>>>({})
   const [prefsMsg, setPrefsMsg] = useState<string | null>(null)
+  const [prefsError, setPrefsError] = useState<string | null>(null)
+  const prefsSeqRef = useRef<Partial<Record<keyof NotificationPrefs, number>>>({})
+  const needsInitialPassword = user?.hasPassword === false
 
   // Account Deletion Confirmation
   const [showDeleteModal, setShowDeleteModal] = useState(false)
@@ -130,8 +133,14 @@ export default function Settings() {
 
     try {
       setSavingPassword(true)
-      await api.changePassword({ currentPassword, newPassword })
-      setPasswordMsg({ type: "success", text: "Password changed successfully." })
+      await api.changePassword(
+        needsInitialPassword ? { newPassword } : { currentPassword, newPassword },
+      )
+      await refreshUser()
+      setPasswordMsg({
+        type: "success",
+        text: needsInitialPassword ? "Password set successfully. You can now sign in with email and password." : "Password changed successfully.",
+      })
       setCurrentPassword("")
       setNewPassword("")
       setConfirmPassword("")
@@ -146,18 +155,32 @@ export default function Settings() {
   }
 
   const togglePref = async (key: keyof NotificationPrefs) => {
-    const updated = { ...notifications, [key]: !notifications[key] }
-    setNotifications(updated)
+    const previousValue = Boolean(notifications[key])
+    const nextValue = !previousValue
+    const seq = (prefsSeqRef.current[key] || 0) + 1
+    prefsSeqRef.current[key] = seq
+
+    setPrefsError(null)
+    setPrefsMsg(null)
+    setNotifications((prev) => ({ ...prev, [key]: nextValue }))
+    setPendingPrefs((prev) => ({ ...prev, [key]: true }))
 
     try {
-      setSavingPrefs(true)
-      await api.updateNotificationSettings(updated)
-      setPrefsMsg("Preferences saved")
-      setTimeout(() => setPrefsMsg(null), 2500)
-    } catch (err) {
-      console.error("Failed to update notification preferences:", err)
+      await api.updateNotificationSettings({ [key]: nextValue })
+      if (prefsSeqRef.current[key] === seq) {
+        setPrefsMsg("Preferences saved")
+        setTimeout(() => setPrefsMsg((curr) => (curr === "Preferences saved" ? null : curr)), 2500)
+      }
+    } catch (err: any) {
+      if (prefsSeqRef.current[key] === seq) {
+        // Restore ONLY the failed setting without reverting unrelated settings
+        setNotifications((prev) => ({ ...prev, [key]: previousValue }))
+        setPrefsError(err?.response?.data?.message || err?.message || "Failed to update notification setting. Reverted.")
+      }
     } finally {
-      setSavingPrefs(false)
+      if (prefsSeqRef.current[key] === seq) {
+        setPendingPrefs((prev) => ({ ...prev, [key]: false }))
+      }
     }
   }
 
@@ -203,7 +226,7 @@ export default function Settings() {
 
   return (
     <div className="min-h-screen bg-[#f4f6fb] pt-14">
-      <div className="max-w-[900px] mx-auto px-6 py-6">
+      <div className="max-w-[900px] mx-auto px-4 sm:px-6 py-4 sm:py-6">
         <div className="flex items-center gap-3 mb-6">
           <SettingsIcon size={22} className="text-indigo-600" />
           <h1 className="text-2xl font-bold text-slate-900">Settings</h1>
@@ -325,6 +348,13 @@ export default function Settings() {
                   )}
                 </div>
 
+                {prefsError && (
+                  <div className="p-3 rounded-xl text-xs font-medium flex items-center gap-2 bg-rose-50 text-rose-700 border border-rose-200">
+                    <AlertCircle size={15} className="shrink-0" />
+                    <span>{prefsError}</span>
+                  </div>
+                )}
+
                 {[
                   {
                     title: "Price Drop Alerts",
@@ -361,7 +391,7 @@ export default function Settings() {
                           <Toggle
                             on={Boolean(notifications[key])}
                             onChange={() => togglePref(key)}
-                            disabled={savingPrefs}
+                            disabled={Boolean(pendingPrefs[key])}
                           />
                         </div>
                       ))}
@@ -375,22 +405,30 @@ export default function Settings() {
             {activeTab === "security" && (
               <div className="bg-white rounded-2xl border border-slate-200 p-6 space-y-5 shadow-2xs">
                 <div>
-                  <h2 className="text-base font-bold text-slate-900">Change Password</h2>
-                  <p className="text-xs text-slate-500 mt-0.5">Ensure your account is using a long, random password.</p>
+                  <h2 className="text-base font-bold text-slate-900">
+                    {needsInitialPassword ? "Set Password" : "Change Password"}
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    {needsInitialPassword
+                      ? "Your account was created via Google Sign-In. Set a local password to enable email/password login too."
+                      : "Ensure your account is using a long, random password."}
+                  </p>
                 </div>
 
                 <form onSubmit={handleChangePassword} className="space-y-4">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-700 mb-1.5">Current Password</label>
-                    <input
-                      type="password"
-                      value={currentPassword}
-                      onChange={(e) => setCurrentPassword(e.target.value)}
-                      required
-                      placeholder="••••••••"
-                      className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
-                    />
-                  </div>
+                  {!needsInitialPassword && (
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-700 mb-1.5">Current Password</label>
+                      <input
+                        type="password"
+                        value={currentPassword}
+                        onChange={(e) => setCurrentPassword(e.target.value)}
+                        required
+                        placeholder="••••••••"
+                        className="w-full px-3.5 py-2 rounded-xl border border-slate-200 text-sm outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
+                      />
+                    </div>
+                  )}
 
                   <div>
                     <label className="block text-xs font-semibold text-slate-700 mb-1.5">New Password</label>
@@ -435,7 +473,7 @@ export default function Settings() {
                     className="bg-indigo-600 text-white px-5 py-2 rounded-xl text-sm font-semibold hover:bg-indigo-700 transition-colors cursor-pointer disabled:opacity-50 flex items-center gap-2"
                   >
                     {savingPassword && <Loader2 size={15} className="animate-spin" />}
-                    Update Password
+                    {needsInitialPassword ? "Set Password" : "Update Password"}
                   </button>
                 </form>
               </div>

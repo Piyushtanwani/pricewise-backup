@@ -268,7 +268,7 @@ export default function Home() {
         </div>
       </section>
 
-      <div className="max-w-[1440px] mx-auto px-6">
+      <div className="max-w-[1440px] mx-auto px-4 sm:px-6">
         {/* Stats */}
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mt-8 mb-12">
           {[

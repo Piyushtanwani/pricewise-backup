@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import prisma from '../utils/prisma';
 import { env } from '../config/env';
@@ -19,39 +20,106 @@ export interface GoogleUserInfo {
   googleId: string;
 }
 
+const assertGoogleClientMatch = (aud?: string, azp?: string): void => {
+  if (!env.google.clientId) {
+    if (env.nodeEnv === 'production') {
+      throw new HttpError(500, 'Google OAuth client ID is not configured on the server.');
+    }
+    return;
+  }
+  const isMatchingAudience = aud === env.google.clientId || azp === env.google.clientId;
+  if (!isMatchingAudience) {
+    throw new HttpError(401, 'Unauthorized: Google token audience does not match server Client ID.');
+  }
+};
+
+const isEmailVerifiedFlag = (val: unknown): boolean => val === true || val === 'true';
+
 /**
- * Verifies a Google ID Token using Google's public tokeninfo API
+ * Verifies a Google ID Token using Google's tokeninfo endpoint and validates
+ * issuer, expiration, audience, verified email, and stable subject identifier.
  */
 export async function verifyGoogleIdToken(idToken: string): Promise<GoogleUserInfo> {
   const res = await fetch(`https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`);
   if (!res.ok) {
-    const errText = await res.text();
-    throw new HttpError(401, `Invalid Google ID token: ${errText}`);
+    throw new HttpError(401, 'Invalid Google ID token.');
   }
 
   const payload: any = await res.json();
-  if (!payload.email) {
-    throw new HttpError(401, 'Google account has no associated email address.');
+  if (!payload.email || typeof payload.sub !== 'string' || !payload.sub.trim()) {
+    throw new HttpError(401, 'Google token is missing required identity claims.');
   }
 
-  // Strictly verify audience if client ID is configured
-  if (env.google.clientId) {
-    const isMatchingAudience = payload.aud === env.google.clientId || payload.azp === env.google.clientId;
-    if (!isMatchingAudience) {
-      throw new HttpError(401, 'Unauthorized: Google ID token audience does not match server Client ID.');
-    }
+  if (payload.iss && payload.iss !== 'accounts.google.com' && payload.iss !== 'https://accounts.google.com') {
+    throw new HttpError(401, 'Unauthorized: Invalid Google token issuer.');
   }
 
-  // Reject unverified email addresses from Google
-  if (payload.email_verified === 'false' || payload.email_verified === false) {
+  if (payload.exp !== undefined && Number(payload.exp) * 1000 <= Date.now()) {
+    throw new HttpError(401, 'Unauthorized: Google ID token has expired.');
+  }
+
+  assertGoogleClientMatch(payload.aud, payload.azp);
+
+  if (!isEmailVerifiedFlag(payload.email_verified)) {
     throw new HttpError(401, 'Unauthorized: Google account email address is not verified.');
   }
 
   return {
-    email: payload.email.toLowerCase(),
-    name: payload.name || payload.email.split('@')[0],
+    email: String(payload.email).toLowerCase(),
+    name: payload.name || String(payload.email).split('@')[0],
     picture: payload.picture,
     googleId: payload.sub,
+  };
+}
+
+/**
+ * Verifies a Google OAuth2 access token via tokeninfo (checking audience/client, expiry,
+ * email_verified, and sub) before fetching profile claims from userinfo.
+ */
+export async function verifyGoogleAccessToken(accessToken: string): Promise<GoogleUserInfo> {
+  const tokenInfoRes = await fetch(
+    `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(accessToken)}`,
+  );
+  if (!tokenInfoRes.ok) {
+    throw new HttpError(401, 'Invalid or expired Google access token.');
+  }
+
+  const tokenInfo: any = await tokenInfoRes.json();
+  if (!tokenInfo.email || typeof tokenInfo.sub !== 'string' || !tokenInfo.sub.trim()) {
+    throw new HttpError(401, 'Google access token is missing required identity claims.');
+  }
+
+  if (tokenInfo.expires_in !== undefined && Number(tokenInfo.expires_in) <= 0) {
+    throw new HttpError(401, 'Google access token has expired.');
+  }
+
+  assertGoogleClientMatch(tokenInfo.aud, tokenInfo.azp);
+
+  if (!isEmailVerifiedFlag(tokenInfo.email_verified)) {
+    throw new HttpError(401, 'Unauthorized: Google account email address is not verified.');
+  }
+
+  const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!userInfoRes.ok) {
+    throw new HttpError(401, 'Failed to fetch verified user profile from Google.');
+  }
+
+  const data: any = await userInfoRes.json();
+  if (data.sub && data.sub !== tokenInfo.sub) {
+    throw new HttpError(401, 'Google token identity mismatch.');
+  }
+  if (data.email_verified === false || data.email_verified === 'false') {
+    throw new HttpError(401, 'Unauthorized: Google account email address is not verified.');
+  }
+
+  const email = String(data.email || tokenInfo.email).toLowerCase();
+  return {
+    email,
+    name: data.name || email.split('@')[0],
+    picture: data.picture,
+    googleId: tokenInfo.sub,
   };
 }
 
@@ -60,7 +128,7 @@ export async function verifyGoogleIdToken(idToken: string): Promise<GoogleUserIn
  */
 export async function exchangeGoogleCode(code: string, redirectUri: string): Promise<GoogleUserInfo> {
   if (!env.google.clientId || !env.google.clientSecret) {
-    throw new HttpError(500, 'Google OAuth credentials (Client_ID and Client_secret) are not configured on the server.');
+    throw new HttpError(500, 'Google OAuth credentials are not configured on the server.');
   }
 
   const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
@@ -76,8 +144,7 @@ export async function exchangeGoogleCode(code: string, redirectUri: string): Pro
   });
 
   if (!tokenRes.ok) {
-    const err = await tokenRes.text();
-    throw new HttpError(401, `Failed to exchange Google authorization code: ${err}`);
+    throw new HttpError(401, 'Failed to exchange Google authorization code.');
   }
 
   const tokenData: any = await tokenRes.json();
@@ -85,22 +152,11 @@ export async function exchangeGoogleCode(code: string, redirectUri: string): Pro
     return verifyGoogleIdToken(tokenData.id_token);
   }
 
-  // Fallback to userinfo endpoint using access_token
-  const userInfoRes = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-    headers: { Authorization: `Bearer ${tokenData.access_token}` },
-  });
-
-  if (!userInfoRes.ok) {
-    throw new HttpError(401, 'Failed to fetch user profile from Google.');
+  if (tokenData.access_token) {
+    return verifyGoogleAccessToken(tokenData.access_token);
   }
 
-  const userPayload: any = await userInfoRes.json();
-  return {
-    email: userPayload.email.toLowerCase(),
-    name: userPayload.name || userPayload.email.split('@')[0],
-    picture: userPayload.picture,
-    googleId: userPayload.sub,
-  };
+  throw new HttpError(401, 'Google authorization response did not include a valid token.');
 }
 
 /**
@@ -112,20 +168,11 @@ export async function authenticateWithGoogle(payload: GoogleAuthPayload) {
   if (payload.credential) {
     googleUser = await verifyGoogleIdToken(payload.credential);
   } else if (payload.code) {
-    const redirectUri = payload.redirectUri || 'http://localhost:5173/auth/callback';
+    const fallbackOrigin = env.corsOrigins[0] || 'http://localhost:5173';
+    const redirectUri = payload.redirectUri || `${fallbackOrigin.replace(/\/+$/, '')}/auth/callback`;
     googleUser = await exchangeGoogleCode(payload.code, redirectUri);
   } else if (payload.accessToken) {
-    const res = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', {
-      headers: { Authorization: `Bearer ${payload.accessToken}` },
-    });
-    if (!res.ok) throw new HttpError(401, 'Invalid Google access token.');
-    const data: any = await res.json();
-    googleUser = {
-      email: data.email.toLowerCase(),
-      name: data.name || data.email.split('@')[0],
-      picture: data.picture,
-      googleId: data.sub,
-    };
+    googleUser = await verifyGoogleAccessToken(payload.accessToken);
   } else {
     throw new HttpError(400, 'Missing Google credential or authorization code.');
   }
@@ -136,25 +183,41 @@ export async function authenticateWithGoogle(payload: GoogleAuthPayload) {
   });
 
   if (!user) {
-    // Generate secure random placeholder hash for OAuth user
-    const dummyPassword = await bcrypt.hash(`GOOGLE_SSO_${Date.now()}_${Math.random()}`, 10);
+    const randomUnusablePassword = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10);
     user = await prisma.user.create({
       data: {
         email: googleUser.email,
         name: googleUser.name,
-        password: dummyPassword,
+        password: randomUnusablePassword,
+        hasPassword: false,
+        googleId: googleUser.googleId,
       },
     });
-  } else if (user.password === 'GUEST_NO_PASSWORD') {
-    // Claim guest placeholder account
-    const dummyPassword = await bcrypt.hash(`GOOGLE_SSO_${Date.now()}_${Math.random()}`, 10);
-    user = await prisma.user.update({
-      where: { id: user.id },
-      data: {
-        name: googleUser.name || user.name,
-        password: dummyPassword,
-      },
-    });
+  } else {
+    if (user.isBanned) {
+      throw new HttpError(403, 'Your account has been suspended. Please contact support.');
+    }
+    if (user.password === 'GUEST_NO_PASSWORD') {
+      const randomUnusablePassword = await bcrypt.hash(crypto.randomBytes(32).toString('hex'), 10);
+      user = await prisma.user.update({
+        where: { id: user.id },
+        data: {
+          name: googleUser.name || user.name,
+          password: randomUnusablePassword,
+          hasPassword: false,
+          googleId: googleUser.googleId,
+        },
+      });
+    } else if (!user.googleId) {
+      user = await prisma.user.update({
+        where: { id: user.id },
+        data: { googleId: googleUser.googleId },
+      });
+    }
+  }
+
+  if (user.isBanned) {
+    throw new HttpError(403, 'Your account has been suspended. Please contact support.');
   }
 
   const token = signToken(user);
