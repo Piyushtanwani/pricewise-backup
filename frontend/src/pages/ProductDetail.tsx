@@ -788,8 +788,16 @@ export default function ProductDetail() {
                     })
                   ) : (
                     <div className="flex items-center justify-between px-3 py-2.5 rounded-xl bg-white border border-slate-200 text-xs col-span-2">
-                      <span className="font-bold text-slate-900">{product.bestStore || "Amazon"} Store</span>
-                      <span className="text-sm font-bold font-mono text-slate-900">{fmt(product.bestPrice)} Current</span>
+                      <span className="font-bold text-slate-700">
+                        {product.bestStore ? `${product.bestStore} Store` : "No Verified Store Listings Yet"}
+                      </span>
+                      <span className="text-sm font-bold font-mono text-slate-900">
+                        {product.bestPrice > 0
+                          ? `${fmt(product.bestPrice)} Current`
+                          : product.mrp > 0
+                          ? `${fmt(product.mrp)} (Est. MRP)`
+                          : "Check Retailers"}
+                      </span>
                     </div>
                   )}
                 </div>

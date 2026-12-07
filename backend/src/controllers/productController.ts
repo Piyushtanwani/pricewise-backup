@@ -534,21 +534,59 @@ export const getProductLiveStores = async (req: Request, res: Response): Promise
     });
 
     const lowestInStock = stores.find((s) => s.stockStatus !== StockStatus.OUT_OF_STOCK)?.price ?? stores[0]?.price ?? 0;
-    const finalStores = stores.map((s) => ({
+    let finalStores = stores.map((s) => ({
       ...s,
       diff: s.stockStatus === StockStatus.OUT_OF_STOCK ? 0 : Math.max(0, s.price - lowestInStock),
     }));
 
-    const bestInStock = finalStores.find((s) => s.stockStatus !== StockStatus.OUT_OF_STOCK) || finalStores[0];
-
     if (forceRefresh) {
+      finalStores = await Promise.all(
+        finalStores.map(async (s) => {
+          try {
+            const scraped = await scrapeLiveStoreListing(s.url, s.store, product.name, product.bestPrice, targetSpecs);
+            if (!scraped) return s;
+
+            const storeBaseline = s.price > 0 ? s.price : productBaselinePrice;
+            const isWithinBaseline = isPriceWithinSanityBounds(scraped.price, storeBaseline, 3000, product.category);
+            const isWithinMrp = Boolean(product.mrp && scraped.price && scraped.price >= 3000 && scraped.price <= product.mrp * 1.25);
+            const isPriceValid = scraped.price && (isWithinBaseline || isWithinMrp);
+
+            return {
+              ...s,
+              price: isPriceValid && scraped.price ? scraped.price : s.price,
+              stockStatus: scraped.stockStatus ?? s.stockStatus,
+              availability: scraped.availability ?? s.availability,
+              url: scraped.directUrl ?? s.url,
+              lastCheckedAt: new Date().toISOString(),
+            };
+          } catch {
+            return s;
+          }
+        }),
+      );
+
+      finalStores.sort((a, b) => {
+        const rank = (status: StockStatus) => (status === StockStatus.IN_STOCK ? 0 : status === StockStatus.LIMITED ? 1 : 2);
+        const rankDiff = rank(a.stockStatus) - rank(b.stockStatus);
+        if (rankDiff !== 0) return rankDiff;
+        return a.price - b.price;
+      });
+
+      const refreshedLowest = finalStores.find((s) => s.stockStatus !== StockStatus.OUT_OF_STOCK)?.price ?? finalStores[0]?.price ?? 0;
+      finalStores = finalStores.map((s) => ({
+        ...s,
+        diff: s.stockStatus === StockStatus.OUT_OF_STOCK ? 0 : Math.max(0, s.price - refreshedLowest),
+      }));
+
       await persistLiveRatesToPostgres(productId, finalStores, productBaselinePrice, product.category);
     }
+
+    const bestInStock = finalStores.find((s) => s.stockStatus !== StockStatus.OUT_OF_STOCK) || finalStores[0];
 
     res.json({
       stores: finalStores,
       bestDealUrl: bestInStock?.url || null,
-      source: 'live_serpapi',
+      source: forceRefresh ? 'live_serpapi_and_scraper' : 'live_serpapi',
       refreshedAt: new Date().toISOString(),
     });
     return;
